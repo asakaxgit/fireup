@@ -9,7 +9,7 @@ Brand and trademark policy is a separate concern; see `TRADEMARKS.md`.
 
 | Registry | Name we ship under | Status |
 | --- | --- | --- |
-| crates.io | `fireup` | Unclaimed as of 2026-11-08. Reservation on hold. |
+| crates.io | `fireup` — **no hyphen** | Unclaimed as of 2026-11-29. Reservation on hold. |
 | npm | `@fireup/<pkg>` — **scoped** | Bare `fireup` is taken. Do not plan on it. |
 | Domain | `fire-up.dev` — **hyphenated** | Held by Saks Industries LLC; see below. |
 
@@ -44,6 +44,14 @@ change, not just the package name.
 
 Fireup is a Rust binary, so `crates.io/fireup` is the name most likely to be
 taken by accident and the one hardest to live without.
+
+The crate is **`fireup`**, not `fire-up`, by owner decision on 2026-11-29. The
+hyphen in `fire-up.dev` exists only because `fireup.dev` was taken; it is not
+part of the name. Without it, the crate, the binary and the library path are
+spelled the same: `cargo install fireup` installs the `fireup` command, and code
+imports `use fireup::…`. A `fire-up` crate would add two more spellings, since
+Rust turns the hyphen into `fire_up` in code. `fire-up` is not reserved as well:
+crates.io's usage policy forbids holding names that will never ship.
 
 **On hold** by owner decision on 2026-11-28: nothing is published, and the
 name stays claimable by anyone until the hold is lifted.
