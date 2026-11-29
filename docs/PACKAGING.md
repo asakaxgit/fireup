@@ -9,9 +9,19 @@ Brand and trademark policy is a separate concern; see `TRADEMARKS.md`.
 
 | Registry | Name we ship under | Status |
 | --- | --- | --- |
-| crates.io | `fireup` | Unclaimed as of 2026-11-08. To be reserved. |
+| crates.io | `fireup` — **no hyphen** | Unclaimed as of 2026-11-29. Reservation on hold. |
 | npm | `@fireup/<pkg>` — **scoped** | Bare `fireup` is taken. Do not plan on it. |
-| Domain | pending | `fireup.io` is **not** available; see below. |
+| Domain | `fire-up.dev` — **hyphenated** | Held by Saks Industries LLC; see below. |
+
+### The domain is `fire-up.dev`, with the hyphen
+
+`fire-up.dev` is held by Saks Industries LLC.
+
+`.dev` is on the HSTS preload list, so the site is HTTPS-only from the start.
+
+`fireup.dev`, without the hyphen, belongs to someone else and is parked. People
+who type the name from memory will sometimes land there. Never print the domain
+without the hyphen — in docs, install commands, or release notes.
 
 ### npm ships scoped, permanently
 
@@ -35,7 +45,18 @@ change, not just the package name.
 Fireup is a Rust binary, so `crates.io/fireup` is the name most likely to be
 taken by accident and the one hardest to live without.
 
-Plan of record: publish a **`0.0.0` reservation crate**, not the real `0.1.0`.
+The crate is **`fireup`**, not `fire-up`, by owner decision on 2026-11-29. The
+hyphen in `fire-up.dev` exists only because `fireup.dev` was taken; it is not
+part of the name. Without it, the crate, the binary and the library path are
+spelled the same: `cargo install fireup` installs the `fireup` command, and code
+imports `use fireup::…`. A `fire-up` crate would add two more spellings, since
+Rust turns the hyphen into `fire_up` in code. `fire-up` is not reserved as well:
+crates.io's usage policy forbids holding names that will never ship.
+
+**On hold** by owner decision on 2026-11-28: nothing is published, and the
+name stays claimable by anyone until the hold is lifted.
+
+Plan of record, for when it is: publish a **`0.0.0` reservation crate**, not the real `0.1.0`.
 The reservation holds the name while the OSS-core / private-cloud split
 is still in flight, so that publishing a name does not also publish
 source that is still being sorted into public and private halves. The real crate
@@ -62,8 +83,8 @@ after.
 A name that was free last week is not free today, so these are re-checked at the
 moment of claiming rather than read off this table.
 
-Two traps are worth knowing, because the first one already produced a wrong
-answer in the earlier name-clearance check:
+Three traps are worth knowing, because each one has already produced a wrong
+answer here:
 
 1. **RDAP does not cover `.io` or `.sh`.** Neither TLD has an entry in IANA's
    bootstrap registry, so `rdap.org` returns `404` for *every* name under them —
@@ -75,6 +96,10 @@ answer in the earlier name-clearance check:
    TLD that is *definitely registered* and confirm the server returns a real
    record. Before trusting "taken", query a nonsense name and confirm it comes
    back not-found.
+3. **Some RDAP servers refuse scripts.** Identity Digital's RDAP server (`.run`,
+   `.tools`, `.systems` and others) returns `403` to a non-browser user agent —
+   for its own `nic.run` too. A `403` is "refused", not "taken" or "free".
+   Send a browser `User-Agent` and confirm the control returns `200` first.
 
 Checked this way with `whois`, as of **2026-11-08**:
 
@@ -87,9 +112,9 @@ Checked this way with `whois`, as of **2026-11-08**:
 | `usefireup.com` | **free** | no match; control `fireup.com` returns a record |
 | `fireup.io` | **taken** | created 2015-11-25, expires 2027-11-25, Cloudflare |
 | `fireup.com` | taken | `clientTransferProhibited`, parked on Afternic |
-| `fireup.dev` | taken | active, parked on Afternic |
+| `fireup.dev` | taken | active, parked on Afternic — not ours; ours is `fire-up.dev` |
 | `getfireup.com` | taken | created 2021-06-03, GoDaddy |
-| `fireup.run`, `fireup.tools`, `fireup.systems` | **unknown** | registry WHOIS answers `TLD is not supported`; needs a registrar lookup |
+| `fireup.run`, `fireup.tools`, `fireup.systems` | **free** (2026-11-28) | RDAP `404` with a browser user agent; control `nic.run` returns `200` (trap 3) |
 
 `fireup.io` serves no site — a CloudFront `403` — and sits behind Cloudflare DNS
 with a 2027 expiry. It is held, not used. That makes it a purchase negotiation
@@ -97,8 +122,5 @@ rather than a registration, which is why it is not the default choice.
 
 ## Open
 
-- **Domain not chosen.** `fireup.io` is unavailable, so the `.io` vs `.sh` choice
-  from the earlier name-clearance check no longer exists as stated. Awaiting a
-  decision between the verified-free candidates.
 - **`@fireup` npm scope unverified.** Needs a logged-in npm account.
-- **crates.io reservation not published.** Awaiting a publish token.
+- **crates.io reservation not published.** On hold by owner decision.
