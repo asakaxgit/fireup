@@ -270,8 +270,10 @@ plane rows live in `fireup_local_documents` — see
 created it, nothing ever wrote the `fireup_data.import_audit` table it read,
 and both were deleted in #120 — see
 [DEPLOYMENT.md](DEPLOYMENT.md#what-this-file-no-longer-claims). Import
-auditing does exist in `fireup::monitoring`, but it is held in memory and is
-not queryable from SQL.
+auditing lives in `fireup::monitoring` and is not queryable from SQL. By
+default it is held in memory; pass `--audit-log <FILE>` to append every entry
+to a JSON Lines file that is synced on each write and read back on the next
+start.
 
 ### Using pgAdmin
 

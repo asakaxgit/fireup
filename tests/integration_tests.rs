@@ -334,8 +334,9 @@ async fn test_end_to_end_backup_import_workflow() -> Result<()> {
 
     // There is deliberately no audit-table assertion here. Import auditing
     // lives in `fireup::monitoring` (`log_audit_entry`), which keeps entries in
-    // memory for the life of the process and writes them to no database, so
-    // there is nothing in Postgres for this test to read back.
+    // memory and, with `audit_log_path`, in a JSON Lines file, but writes them
+    // to no database, so there is nothing in Postgres for this test to read
+    // back.
 
     test_db.cleanup().await?;
     Ok(())

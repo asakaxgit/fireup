@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use tracing::{info, warn, Level};
 use tracing_subscriber;
@@ -55,6 +55,10 @@ struct Cli {
     /// Output logs in JSON format
     #[arg(long, global = true)]
     json_logs: bool,
+
+    /// Append audit entries to this JSON Lines file, so they survive a restart
+    #[arg(long, global = true, value_name = "FILE")]
+    audit_log: Option<PathBuf>,
 }
 
 #[derive(ValueEnum, Clone, Debug)]
@@ -267,7 +271,11 @@ async fn main() -> Result<()> {
     initialize_logging(&cli)?;
     
     // Initialize monitoring system
-    monitoring::initialize_monitoring(monitoring::MonitoringConfig::default());
+    monitoring::try_initialize_monitoring(monitoring::MonitoringConfig {
+        audit_log_path: cli.audit_log.clone(),
+        ..monitoring::MonitoringConfig::default()
+    })
+    .with_context(|| format!("failed to open audit log {:?}", cli.audit_log))?;
     
     info!("Starting Fireup migration tool v{}", env!("CARGO_PKG_VERSION"));
     
