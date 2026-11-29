@@ -1,5 +1,8 @@
 // Comprehensive monitoring and audit logging system
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Utc};
 use serde::{Serialize, Deserialize};
@@ -12,8 +15,15 @@ pub struct MonitoringConfig {
     pub enable_performance_tracking: bool,
     pub enable_audit_logging: bool,
     pub max_completed_operations: usize,
+    /// How many audit entries to keep in memory. With an `audit_log_path` this
+    /// caps only the cache: older entries stay in the file and are read back
+    /// from it. Without one, entries past the cap are dropped.
     pub max_audit_entries: usize,
     pub min_tracking_duration_ms: u64,
+    /// Append-only JSON Lines file that every audit entry is written to before
+    /// it is cached. Entries already in the file are loaded on startup, so they
+    /// survive a restart. `None` keeps the audit log in memory only.
+    pub audit_log_path: Option<PathBuf>,
 }
 
 impl Default for MonitoringConfig {
@@ -24,6 +34,7 @@ impl Default for MonitoringConfig {
             max_completed_operations: 1000,
             max_audit_entries: 10000,
             min_tracking_duration_ms: 100,
+            audit_log_path: None,
         }
     }
 }
@@ -186,24 +197,161 @@ impl OperationTracker {
     }
 }
 
+/// Append-only audit file, one JSON-encoded [`AuditEntry`] per line.
+struct AuditSink {
+    path: PathBuf,
+    file: File,
+    /// The file may end in a partial line: a crash cut the last write short,
+    /// or a failed `write_all` left a prefix behind. The next entry must start
+    /// on its own line instead of being glued onto the fragment.
+    torn: bool,
+}
+
+impl AuditSink {
+    /// Open (or create) the file and load the newest `keep` entries in it,
+    /// along with the count of every entry it holds.
+    ///
+    /// A line that does not parse is skipped with a warning rather than failing
+    /// the open: the likeliest cause is a write cut short by a crash, and one
+    /// torn entry must not cost the rest of the log.
+    fn open(path: &Path, keep: usize) -> io::Result<(Self, VecDeque<AuditEntry>, usize)> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create(true)
+            .open(path)?;
+        let (entries, total) = read_audit_tail(path, keep)?;
+
+        let mut torn = false;
+        if file.seek(SeekFrom::End(0))? > 0 {
+            file.seek(SeekFrom::End(-1))?;
+            let mut last = [0u8; 1];
+            file.read_exact(&mut last)?;
+            torn = last[0] != b'\n';
+        }
+
+        Ok((Self { path: path.to_path_buf(), file, torn }, entries, total))
+    }
+
+    /// Write one entry and sync it to disk before returning.
+    fn append(&mut self, entry: &AuditEntry) -> io::Result<()> {
+        let mut line = Vec::new();
+        if self.torn {
+            line.push(b'\n');
+        }
+        serde_json::to_writer(&mut line, entry)?;
+        line.push(b'\n');
+        // Until the whole line is down, assume a prefix of it may be.
+        self.torn = true;
+        self.file.write_all(&line)?;
+        self.torn = false;
+        self.file.sync_data()
+    }
+}
+
+/// Stream the file, keeping only the newest `keep` entries, and count every
+/// entry that parses. Lines are split on bytes so a line cut inside a UTF-8
+/// character is skipped like any other malformed line.
+fn read_audit_tail(path: &Path, keep: usize) -> io::Result<(VecDeque<AuditEntry>, usize)> {
+    let mut reader = BufReader::new(File::open(path)?);
+    let mut tail = VecDeque::new();
+    let mut total = 0;
+    let mut line = Vec::new();
+    let mut number = 0;
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        number += 1;
+        if line.trim_ascii().is_empty() {
+            continue;
+        }
+        match serde_json::from_slice(&line) {
+            Ok(entry) => {
+                total += 1;
+                tail.push_back(entry);
+                if tail.len() > keep {
+                    tail.pop_front();
+                }
+            }
+            Err(e) => warn!(
+                path = %path.display(),
+                line = number,
+                error = %e,
+                "Skipping unreadable audit log line"
+            ),
+        }
+    }
+    Ok((tail, total))
+}
+
+/// Audit entries: a capped cache of the most recent ones, plus the durable
+/// sink when one is configured. One lock covers both so the file and the cache
+/// always agree on order.
+struct AuditLog {
+    recent: VecDeque<AuditEntry>,
+    total: usize,
+    sink: Option<AuditSink>,
+}
+
 /// Main monitoring system
 pub struct MonitoringSystem {
     config: MonitoringConfig,
     active_operations: Arc<Mutex<HashMap<String, PerformanceMetric>>>,
     completed_operations: Arc<Mutex<Vec<PerformanceMetric>>>,
-    audit_log: Arc<Mutex<Vec<AuditEntry>>>,
+    audit_log: Arc<Mutex<AuditLog>>,
 }
 
 impl MonitoringSystem {
-    /// Create a new monitoring system with configuration
+    /// Create a new monitoring system with configuration.
+    ///
+    /// If `audit_log_path` cannot be opened this logs an error and keeps the
+    /// audit log in memory only; use [`MonitoringSystem::open`] to fail instead.
     pub fn new(config: MonitoringConfig) -> Self {
+        match Self::open(config.clone()) {
+            Ok(system) => system,
+            Err(e) => {
+                error!(
+                    path = ?config.audit_log_path,
+                    error = %e,
+                    "Cannot open the audit log file; audit entries will be kept in memory only"
+                );
+                Self::open(MonitoringConfig { audit_log_path: None, ..config })
+                    .expect("a memory-only monitoring system opens no file")
+            }
+        }
+    }
+
+    /// Create a new monitoring system, opening `audit_log_path` if one is set
+    /// and loading the entries already in it.
+    pub fn open(config: MonitoringConfig) -> io::Result<Self> {
         info!("Initializing monitoring system with config: {:?}", config);
-        
-        Self {
+
+        let (sink, recent, total) = match &config.audit_log_path {
+            Some(path) => {
+                let (sink, recent, total) = AuditSink::open(path, config.max_audit_entries)?;
+                (Some(sink), recent, total)
+            }
+            None => (None, VecDeque::new(), 0),
+        };
+
+        Ok(Self {
             config,
             active_operations: Arc::new(Mutex::new(HashMap::new())),
             completed_operations: Arc::new(Mutex::new(Vec::new())),
-            audit_log: Arc::new(Mutex::new(Vec::new())),
+            audit_log: Arc::new(Mutex::new(AuditLog { recent, total, sink })),
+        })
+    }
+
+    /// Another handle on the same state, for an [`OperationTracker`] to report
+    /// back into.
+    fn share(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            active_operations: Arc::clone(&self.active_operations),
+            completed_operations: Arc::clone(&self.completed_operations),
+            audit_log: Arc::clone(&self.audit_log),
         }
     }
     
@@ -241,7 +389,7 @@ impl MonitoringSystem {
             operation_name: operation_name.to_string(),
             start_time,
             metadata: Arc::new(Mutex::new(HashMap::new())),
-            monitoring_system: Arc::new(MonitoringSystem::new(self.config.clone())),
+            monitoring_system: Arc::new(self.share()),
         }
     }
     
@@ -368,17 +516,33 @@ impl MonitoringSystem {
             }
         }
         
-        // Store in audit log (with size limit)
-        if let Ok(mut audit_log) = self.audit_log.lock() {
-            audit_log.push(entry);
-            
-            // Maintain size limit
-            if audit_log.len() > self.config.max_audit_entries {
-                audit_log.remove(0);
-            }
+        let mut audit_log = self
+            .audit_log
+            .lock()
+            .map_err(|_| "audit log lock poisoned".to_string())?;
+
+        // Durable first: an entry the file did not take is still cached, but
+        // the caller is told it was not persisted.
+        let persisted = match audit_log.sink.as_mut() {
+            Some(sink) => sink.append(&entry).map_err(|e| {
+                error!(
+                    audit_id = %entry.id,
+                    path = %sink.path.display(),
+                    error = %e,
+                    "Failed to persist audit entry"
+                );
+                format!("failed to persist audit entry {}: {}", entry.id, e)
+            }),
+            None => Ok(()),
+        };
+
+        audit_log.total += 1;
+        audit_log.recent.push_back(entry);
+        while audit_log.recent.len() > self.config.max_audit_entries {
+            audit_log.recent.pop_front();
         }
-        
-        Ok(())
+
+        persisted
     }
     
     /// Get system statistics
@@ -403,7 +567,7 @@ impl MonitoringSystem {
         };
         
         let audit_count = self.audit_log.lock()
-            .map(|log| log.len())
+            .map(|log| log.total)
             .unwrap_or(0);
         
         let total_operations = active_count + completed_ops.len();
@@ -457,17 +621,48 @@ impl MonitoringSystem {
             .collect()
     }
     
-    /// Get recent audit entries
+    /// Get recent audit entries, newest first.
+    ///
+    /// Served from the in-memory cache when it holds enough; otherwise the
+    /// cache is extended with older entries read back from the audit log file,
+    /// so entries older than the cache are not lost to `max_audit_entries`.
     pub async fn get_recent_audit_entries(&self, limit: usize) -> Vec<AuditEntry> {
         let audit_log = match self.audit_log.lock() {
-            Ok(audit_log) => audit_log.clone(),
+            Ok(audit_log) => audit_log,
             Err(_) => {
                 warn!("Failed to lock audit log for recent entries");
                 return Vec::new();
             }
         };
-        
-        audit_log.iter()
+
+        if limit > audit_log.recent.len() && audit_log.total > audit_log.recent.len() {
+            if let Some(sink) = &audit_log.sink {
+                // The cache is the newest stretch of the log, and may hold
+                // entries the file never took. Every file entry newer than the
+                // oldest cached one is therefore cached too, so the file only
+                // supplies what precedes the cache.
+                let wanted = limit.saturating_add(audit_log.recent.len());
+                match read_audit_tail(&sink.path, wanted) {
+                    Ok((older, _)) => {
+                        let cached: HashSet<&str> =
+                            audit_log.recent.iter().map(|e| e.id.as_str()).collect();
+                        return audit_log.recent.iter()
+                            .rev()
+                            .chain(older.iter().rev().filter(|e| !cached.contains(e.id.as_str())))
+                            .take(limit)
+                            .cloned()
+                            .collect();
+                    }
+                    Err(e) => warn!(
+                        path = %sink.path.display(),
+                        error = %e,
+                        "Failed to read the audit log file; returning cached entries only"
+                    ),
+                }
+            }
+        }
+
+        audit_log.recent.iter()
             .rev()
             .take(limit)
             .cloned()
@@ -490,6 +685,18 @@ pub fn initialize_monitoring(config: MonitoringConfig) {
     }
 }
 
+/// Initialize the global monitoring system, failing if `audit_log_path` cannot
+/// be opened instead of falling back to an in-memory audit log.
+///
+/// Like [`initialize_monitoring`], only the first call takes effect.
+pub fn try_initialize_monitoring(config: MonitoringConfig) -> io::Result<()> {
+    let system = MonitoringSystem::open(config)?;
+    if MONITORING_SYSTEM.set(Arc::new(system)).is_err() {
+        debug!("Monitoring system already initialized; keeping the existing configuration");
+    }
+    Ok(())
+}
+
 /// Get the global monitoring system instance.
 ///
 /// Falls back to the default configuration instead of panicking: the parser,
@@ -499,4 +706,211 @@ pub fn get_monitoring_system() -> Arc<MonitoringSystem> {
     MONITORING_SYSTEM
         .get_or_init(|| Arc::new(MonitoringSystem::new(MonitoringConfig::default())))
         .clone()
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn durable_config(path: &Path, max_audit_entries: usize) -> MonitoringConfig {
+        MonitoringConfig {
+            max_audit_entries,
+            audit_log_path: Some(path.to_path_buf()),
+            ..MonitoringConfig::default()
+        }
+    }
+
+    async fn log(system: &MonitoringSystem, resource_id: &str) -> Result<(), String> {
+        system
+            .log_audit_entry(
+                AuditOperationType::DataModification,
+                "document",
+                resource_id,
+                "write",
+                AuditResult::Success,
+                HashMap::new(),
+                None,
+            )
+            .await
+    }
+
+    fn resource_ids(entries: &[AuditEntry]) -> Vec<&str> {
+        entries.iter().map(|e| e.resource_id.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn audit_entries_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+
+        let system = MonitoringSystem::open(durable_config(&path, 100)).unwrap();
+        for id in ["a", "b", "c"] {
+            log(&system, id).await.unwrap();
+        }
+        drop(system);
+
+        let restarted = MonitoringSystem::open(durable_config(&path, 100)).unwrap();
+        let entries = restarted.get_recent_audit_entries(10).await;
+        assert_eq!(resource_ids(&entries), ["c", "b", "a"]);
+        assert_eq!(restarted.get_system_stats().await.audit_entries, 3);
+
+        log(&restarted, "d").await.unwrap();
+        let entries = restarted.get_recent_audit_entries(10).await;
+        assert_eq!(resource_ids(&entries), ["d", "c", "b", "a"]);
+    }
+
+    #[tokio::test]
+    async fn the_cache_cap_no_longer_loses_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+
+        let system = MonitoringSystem::open(durable_config(&path, 2)).unwrap();
+        for id in ["a", "b", "c", "d", "e"] {
+            log(&system, id).await.unwrap();
+        }
+
+        assert_eq!(system.audit_log.lock().unwrap().recent.len(), 2);
+        assert_eq!(resource_ids(&system.get_recent_audit_entries(2).await), ["e", "d"]);
+        assert_eq!(
+            resource_ids(&system.get_recent_audit_entries(10).await),
+            ["e", "d", "c", "b", "a"]
+        );
+        assert_eq!(system.get_system_stats().await.audit_entries, 5);
+
+        // A restart loads only the newest entries into the cache, and still
+        // reaches the rest through the file.
+        drop(system);
+        let restarted = MonitoringSystem::open(durable_config(&path, 2)).unwrap();
+        let cached: Vec<AuditEntry> = restarted.audit_log.lock().unwrap().recent.iter().cloned().collect();
+        assert_eq!(resource_ids(&cached), ["d", "e"]);
+        assert_eq!(restarted.get_recent_audit_entries(10).await.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_torn_final_line_is_skipped_and_the_next_entry_starts_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+
+        let system = MonitoringSystem::open(durable_config(&path, 100)).unwrap();
+        log(&system, "a").await.unwrap();
+        drop(system);
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(br#"{"id":"torn","timest"#)
+            .unwrap();
+
+        let restarted = MonitoringSystem::open(durable_config(&path, 100)).unwrap();
+        assert_eq!(resource_ids(&restarted.get_recent_audit_entries(10).await), ["a"]);
+        log(&restarted, "b").await.unwrap();
+        drop(restarted);
+
+        let reread = MonitoringSystem::open(durable_config(&path, 100)).unwrap();
+        assert_eq!(resource_ids(&reread.get_recent_audit_entries(10).await), ["b", "a"]);
+    }
+
+    #[tokio::test]
+    async fn a_line_cut_inside_a_utf8_character_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+
+        let system = MonitoringSystem::open(durable_config(&path, 100)).unwrap();
+        log(&system, "a").await.unwrap();
+        drop(system);
+        let mut torn = br#"{"id":"torn","resource_id":"caf"#.to_vec();
+        torn.push("é".as_bytes()[0]);
+        OpenOptions::new().append(true).open(&path).unwrap().write_all(&torn).unwrap();
+
+        let restarted = MonitoringSystem::open(durable_config(&path, 100)).unwrap();
+        log(&restarted, "b").await.unwrap();
+        assert_eq!(resource_ids(&restarted.get_recent_audit_entries(10).await), ["b", "a"]);
+    }
+
+    #[tokio::test]
+    async fn an_append_after_a_partial_write_starts_on_its_own_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+
+        let system = MonitoringSystem::open(durable_config(&path, 100)).unwrap();
+        log(&system, "a").await.unwrap();
+        {
+            // What a `write_all` that failed partway leaves behind.
+            let mut audit_log = system.audit_log.lock().unwrap();
+            let sink = audit_log.sink.as_mut().unwrap();
+            sink.file.write_all(br#"{"id":"partial","#).unwrap();
+            sink.torn = true;
+        }
+        log(&system, "b").await.unwrap();
+        drop(system);
+
+        let reread = MonitoringSystem::open(durable_config(&path, 100)).unwrap();
+        assert_eq!(resource_ids(&reread.get_recent_audit_entries(10).await), ["b", "a"]);
+    }
+
+    #[tokio::test]
+    async fn a_cached_entry_the_file_missed_is_still_returned_with_file_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+
+        let system = MonitoringSystem::open(durable_config(&path, 2)).unwrap();
+        log(&system, "a").await.unwrap();
+        log(&system, "b").await.unwrap();
+        // Stand in for a failed write: `c` reaches the cache but not the file.
+        let sink = system.audit_log.lock().unwrap().sink.take();
+        log(&system, "c").await.unwrap();
+        system.audit_log.lock().unwrap().sink = sink;
+
+        assert_eq!(resource_ids(&system.get_recent_audit_entries(2).await), ["c", "b"]);
+        assert_eq!(resource_ids(&system.get_recent_audit_entries(3).await), ["c", "b", "a"]);
+    }
+
+    #[tokio::test]
+    async fn without_a_path_the_cap_still_drops_the_oldest() {
+        let system = MonitoringSystem::new(MonitoringConfig {
+            max_audit_entries: 2,
+            ..MonitoringConfig::default()
+        });
+        for id in ["a", "b", "c"] {
+            log(&system, id).await.unwrap();
+        }
+
+        assert_eq!(resource_ids(&system.get_recent_audit_entries(10).await), ["c", "b"]);
+        assert_eq!(system.get_system_stats().await.audit_entries, 3);
+    }
+
+    #[test]
+    fn an_unopenable_path_fails_open_and_falls_back_in_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = durable_config(dir.path(), 100);
+
+        assert!(MonitoringSystem::open(config.clone()).is_err());
+        let system = MonitoringSystem::new(config);
+        assert!(system.audit_log.lock().unwrap().sink.is_none());
+    }
+
+    #[tokio::test]
+    async fn disabled_audit_logging_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let system = MonitoringSystem::open(MonitoringConfig {
+            enable_audit_logging: false,
+            ..durable_config(&path, 100)
+        })
+        .unwrap();
+
+        log(&system, "a").await.unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_operation_tracker_reports_into_the_system_that_started_it() {
+        let system = MonitoringSystem::new(MonitoringConfig::default());
+        let tracker = system.start_operation("import").await;
+        assert_eq!(system.get_system_stats().await.active_operations, 1);
+
+        tracker.complete_success().await.unwrap();
+        let stats = system.get_system_stats().await;
+        assert_eq!(stats.active_operations, 0);
+        assert_eq!(stats.successful_operations, 1);
+    }
 }
