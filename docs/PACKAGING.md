@@ -9,7 +9,7 @@ Brand and trademark policy is a separate concern; see `TRADEMARKS.md`.
 
 | Registry | Name we ship under | Status |
 | --- | --- | --- |
-| crates.io | `fireup` — **no hyphen** | Unclaimed as of 2026-11-29. Reservation on hold. |
+| crates.io | `fireup` — **no hyphen** | Held: `0.0.0` reservation published 2026-12-01; see below. |
 | npm | `@fireup/<pkg>` — **scoped** | Bare `fireup` is taken. Do not plan on it. |
 | Domain | `fire-up.dev` — **hyphenated** | Held by Saks Industries LLC; see below. |
 
@@ -53,30 +53,30 @@ imports `use fireup::…`. A `fire-up` crate would add two more spellings, since
 Rust turns the hyphen into `fire_up` in code. `fire-up` is not reserved as well:
 crates.io's usage policy forbids holding names that will never ship.
 
-**On hold** by owner decision on 2026-11-28: nothing is published, and the
-name stays claimable by anyone until the hold is lifted.
+**Held.** A **`0.0.0` reservation crate** was published on 2026-12-01, not the
+real `0.1.0`. Read back from `https://crates.io/api/v1/crates/fireup` and its
+`/owners` endpoint: version `0.0.0`, `license = "Apache-2.0"`, owner
+`asakaxgit` (a crates.io user account; crates.io crates are owned by users, and
+a GitHub team can be added as co-owner later).
 
-Plan of record, for when it is: publish a **`0.0.0` reservation crate**, not the real `0.1.0`.
 The reservation holds the name while the OSS-core / private-cloud split
 is still in flight, so that publishing a name does not also publish
-source that is still being sorted into public and private halves. The real crate
-replaces it when the split has settled and the published tarball is known to
-build on its own.
+source that is still being sorted into public and private halves. It is a
+standalone package, not this tree: a `main` that prints a pointer to the
+repository, a README saying it is a placeholder and that Fireup is not
+affiliated with Google or Firebase, and `repository` and `homepage` set to
+`https://github.com/asakaxgit/fireup` and `https://fire-up.dev`.
 
-Prerequisites, none of which are satisfied by the current manifest:
+The real crate replaces it when the split has settled and the published tarball
+is known to build on its own. Before that publish:
 
-- A crates.io API token with publish scope, for the Saks Industries account that
-  should own the crate. Read it from the environment; never commit it.
-- `license = "Apache-2.0"` — already correct in `Cargo.toml`, and consistent
-  with `LICENSE` and the README.
-- `repository` and `readme` fields. Both are **absent** from `Cargo.toml` today.
-  They are deliberately not added here: the repository URL is exactly what
-  the OSS-core / private-cloud split may change, so adding it now would mean
-  changing it twice.
-
-A published version cannot be deleted, only yanked, and yanking leaves the
-metadata in place. Everything above is checked before the first publish, not
-after.
+- `repository` and `readme` are still **absent** from this tree's `Cargo.toml`,
+  deliberately: the repository URL is exactly what the OSS-core / private-cloud
+  split may change. Add them once it has settled.
+- Publish as `0.1.0` or later. `0.0.0` stays on the registry; it can be yanked,
+  but a published version cannot be deleted, and yanking leaves the metadata in
+  place.
+- The token comes from the environment; never commit it.
 
 ## Verifying availability
 
@@ -105,7 +105,7 @@ Checked this way with `whois`, as of **2026-11-08**:
 
 | Name | Status | Evidence |
 | --- | --- | --- |
-| `crates.io/fireup` | **free** | API `404`, search returns 0 crates |
+| `crates.io/fireup` | **ours** (2026-12-01) | was API `404` until our `0.0.0` reservation; see above |
 | `fireup.sh` | **free** | not-found; control `bun.sh` returns a full record |
 | `fireup.rs` | **free** | not-registered; control `docs.rs` returns a record |
 | `fireup.build` | **free** | not-found; control `nic.build` returns a record |
@@ -123,4 +123,3 @@ rather than a registration, which is why it is not the default choice.
 ## Open
 
 - **`@fireup` npm scope unverified.** Needs a logged-in npm account.
-- **crates.io reservation not published.** On hold by owner decision.
