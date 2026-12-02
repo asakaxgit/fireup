@@ -1,0 +1,36 @@
+{
+  "name": "fireup-admin",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Optional helper that points Google's official firebase-admin SDK at `fireup local`. Not affiliated with Google or Firebase.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepare": "npm run build",
+    "test": "npm run build && node --test test/env.test.mjs",
+    "test:local": "npm run build && node --test test/local.test.mjs"
+  },
+  "peerDependencies": {
+    "firebase-admin": "^13.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "firebase-admin": "^13.0.0",
+    "typescript": "^5.6.0"
+  }
+}
