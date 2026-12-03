@@ -1,14 +1,26 @@
 // A thin, opt-in helper that points Google's own `firebase-admin` at
-// `fireup local`. It does two things and no more: it sets the documented
-// emulator host variables every official SDK already honours, and it calls
-// `initializeApp` with a project id. Every Firestore and Auth call after that is
-// `firebase-admin`'s own code — nothing here reimplements or wraps an Admin API.
+// `fireup local`. It initializes an app with a project id and hands back
+// `firebase-admin`'s own Firestore and Auth for it, aimed at Fireup. Every call
+// after that is `firebase-admin`'s own code — nothing here reimplements or wraps
+// an Admin API.
 //
-// The variables are the public contract from Google's "Connect your app to the
-// emulator" pages; Fireup serves all three surfaces on one port.
+// Firestore is aimed by rewriting the client's endpoint through its public
+// `settings({ host, ssl })`, the call Google's "Connect your app to the Cloud
+// Firestore emulator" page documents next to the environment variable. That is
+// per client: nothing process-wide changes, and another app in the same process
+// can still talk to Google.
+//
+// Auth has no such option. `firebase-admin` decides between Google and an
+// emulator from `FIREBASE_AUTH_EMULATOR_HOST` alone, and the same switch makes it
+// mint and accept the emulator's unsigned tokens, so `auth()` sets that variable
+// — and only when it is called.
 
 import { initializeApp } from 'firebase-admin/app';
 import type { App } from 'firebase-admin/app';
+import { getAuth } from 'firebase-admin/auth';
+import type { Auth } from 'firebase-admin/auth';
+import { getFirestore } from 'firebase-admin/firestore';
+import type { Firestore } from 'firebase-admin/firestore';
 
 /** Where `fireup local` listens unless told otherwise (`--port`). */
 export const DEFAULT_FIREUP_HOST = '127.0.0.1:4589';
@@ -16,16 +28,8 @@ export const DEFAULT_FIREUP_HOST = '127.0.0.1:4589';
 /** The Docker Compose service's default `--project-id`. */
 export const DEFAULT_FIREUP_PROJECT_ID = 'fireup-local';
 
-/** The emulator host variables Fireup serves, all on the same `host:port`. */
-export const FIREUP_EMULATOR_ENV_VARS = [
-  'FIRESTORE_EMULATOR_HOST',
-  'FIREBASE_AUTH_EMULATOR_HOST',
-  'DATASTORE_EMULATOR_HOST',
-] as const;
-
-export type FireupEmulatorEnvVar = (typeof FIREUP_EMULATOR_ENV_VARS)[number];
-
-export type FireupEmulatorEnv = Record<FireupEmulatorEnvVar, string>;
+/** The Firestore database `getFirestore(app)` opens when given no id. */
+const DEFAULT_DATABASE_ID = '(default)';
 
 export interface FireupAppOptions {
   /** `host:port` of `fireup local`, with no scheme. Defaults to `127.0.0.1:4589`. */
@@ -36,13 +40,32 @@ export interface FireupAppOptions {
   appName?: string;
 }
 
+export interface FireupApp {
+  /** The `firebase-admin` app, as `initializeApp` returned it. */
+  readonly app: App;
+  /** The Fireup `host:port` its clients are aimed at. */
+  readonly host: string;
+  /**
+   * `firebase-admin`'s `getFirestore(app, databaseId)`, its endpoint rewritten
+   * to `host` over plain-text gRPC. Call this before the first `getFirestore`
+   * use of that database: a Firestore client's endpoint is fixed once used.
+   */
+  readonly firestore: (databaseId?: string) => Firestore;
+  /**
+   * `firebase-admin`'s `getAuth(app)`, after setting
+   * `FIREBASE_AUTH_EMULATOR_HOST` to `host`. Unlike `firestore()` this is
+   * process-wide: it aims every Admin Auth client in the process at Fireup.
+   */
+  readonly auth: () => Auth;
+}
+
 // `host:port`, where host is a name, an IPv4 address or a bracketed IPv6
 // address. The SDKs prepend their own scheme, so `http://…` would become
 // `http://http://…` in one client and a DNS failure in another.
 //
 // Names are an allow-list of hostname characters, not "anything but `:/`":
 // the Auth client pastes the value into a URL template, so `localhost?x:4589`,
-// `localhost#x:4589` or `user@localhost:4589` would match the variables yet
+// `localhost#x:4589` or `user@localhost:4589` would pass a looser check yet
 // send requests to port 80 or another host.
 const HOST_PORT = /^(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+):(\d{1,5})$/;
 
@@ -57,60 +80,63 @@ const parseHost = (host: string): string => {
   return host;
 };
 
-/**
- * The emulator host variables for a Fireup server, without touching
- * `process.env`. Useful for spawning a child process or printing shell exports.
- */
-export const fireupEmulatorEnv = (host: string = DEFAULT_FIREUP_HOST): FireupEmulatorEnv => {
-  const value = parseHost(host);
-  return {
-    FIRESTORE_EMULATOR_HOST: value,
-    FIREBASE_AUTH_EMULATOR_HOST: value,
-    DATASTORE_EMULATOR_HOST: value,
-  };
-};
-
-/**
- * Writes the emulator host variables into `env` (default `process.env`).
- *
- * Throws, and writes nothing, if any of them already names a different host: a
- * process whose Firestore goes to Fireup while its Auth still goes to Google's
- * emulator — or to production — fails in ways that look like Fireup bugs.
- */
-export const applyFireupEmulatorEnv = (
-  host: string = DEFAULT_FIREUP_HOST,
-  env: NodeJS.ProcessEnv = process.env,
-): FireupEmulatorEnv => {
-  const wanted = fireupEmulatorEnv(host);
-  for (const name of FIREUP_EMULATOR_ENV_VARS) {
-    const current = env[name];
-    if (current !== undefined && current !== '' && current !== wanted[name]) {
-      throw new Error(
-        `fireup-admin: ${name} is already "${current}", not "${wanted[name]}". ` +
-          'Unset it or pass the same host, so every client in this process talks to one server.',
-      );
-    }
+// An emulator variable aimed elsewhere beats anything this package does: the
+// Firestore client lets FIRESTORE_EMULATOR_HOST override `settings({ host })`,
+// and Auth has only its variable. Either way the client would quietly talk to
+// another server, which fails in ways that look like Fireup bugs.
+const refuseConflictingEnv = (name: string, host: string, env: NodeJS.ProcessEnv): void => {
+  const current = env[name];
+  if (current !== undefined && current !== '' && current !== host) {
+    throw new Error(
+      `fireup-admin: ${name} is "${current}", which would override "${host}". ` +
+        'Unset it, or pass the same host.',
+    );
   }
-  Object.assign(env, wanted);
-  return wanted;
 };
 
 /**
- * Points this process at `fireup local` and initializes a `firebase-admin` app.
+ * Initializes a `firebase-admin` app for `fireup local` and returns it with
+ * Firestore and Auth accessors aimed at that server.
  *
- * Use the returned app with `firebase-admin`'s own `getFirestore(app)` and
- * `getAuth(app)`. No credential is passed: in emulator mode the Admin SDK skips
- * credential resolution, so no service account is needed or read.
+ * Nothing is aimed anywhere until `firestore()` or `auth()` is called. No
+ * credential is passed: an endpoint-rewritten Firestore client and an Auth
+ * client in emulator mode never resolve one, so no service account is needed
+ * or read.
  */
-export const initializeFireupApp = (options: FireupAppOptions = {}): App => {
+export const initializeFireupApp = (options: FireupAppOptions = {}): FireupApp => {
+  const host = parseHost(options.host ?? DEFAULT_FIREUP_HOST);
   const projectId = options.projectId ?? DEFAULT_FIREUP_PROJECT_ID;
   if (projectId === '') {
     throw new Error('fireup-admin: projectId must not be empty');
   }
-  // Before initializeApp: the Admin SDK reads FIRESTORE_EMULATOR_HOST when it
-  // builds the Firestore client, which must not happen against the cloud.
-  applyFireupEmulatorEnv(options.host ?? DEFAULT_FIREUP_HOST);
-  return options.appName === undefined
-    ? initializeApp({ projectId })
-    : initializeApp({ projectId }, options.appName);
+  const app =
+    options.appName === undefined
+      ? initializeApp({ projectId })
+      : initializeApp({ projectId }, options.appName);
+
+  // `getFirestore` caches one client per database, and `settings()` may only
+  // be called on it once, so remember which ones are already aimed.
+  const aimed = new Map<string, Firestore>();
+
+  const firestore = (databaseId: string = DEFAULT_DATABASE_ID): Firestore => {
+    const known = aimed.get(databaseId);
+    if (known !== undefined) {
+      return known;
+    }
+    refuseConflictingEnv('FIRESTORE_EMULATOR_HOST', host, process.env);
+    const db = getFirestore(app, databaseId);
+    // `ssl: false` also makes the client send the emulator's
+    // `Authorization: Bearer owner` header instead of asking for credentials.
+    db.settings({ host, ssl: false });
+    aimed.set(databaseId, db);
+    return db;
+  };
+
+  const auth = (): Auth => {
+    refuseConflictingEnv('FIREBASE_AUTH_EMULATOR_HOST', host, process.env);
+    process.env.FIREBASE_AUTH_EMULATOR_HOST = host;
+    return getAuth(app);
+  };
+
+  return { app, host, firestore, auth };
 };

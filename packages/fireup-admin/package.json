@@ -23,7 +23,7 @@
     "build": "tsc -p tsconfig.json",
     "prepare": "npm run build",
     "typecheck:test": "tsc -p test/tsconfig.json",
-    "test": "npm run build && npm run typecheck:test && node --test test/env.test.ts",
+    "test": "npm run build && npm run typecheck:test && node --test test/app.test.ts",
     "test:local": "npm run build && npm run typecheck:test && node --test test/local.test.ts"
   },
   "peerDependencies": {

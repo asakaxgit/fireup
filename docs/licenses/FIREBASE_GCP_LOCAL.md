@@ -52,7 +52,7 @@ and nothing here was obtained by decompiling or analysing a binary.
 | `sha2` | 0.11 | MIT OR Apache-2.0 | [crates.io](https://crates.io/crates/sha2) | salted SHA-256 password digests for locally stored accounts (`src/local/auth/user.rs`) | Yes (crate license) | Public OSS (RustCrypto), not Google code. Already in the tree transitively. Chosen over hand-rolling a hash; **not** a production password-storage scheme — see the Phase L notes below. |
 | `firebase-admin` (npm, **test-only**) | ^13.0.0 | Apache-2.0 | [npm](https://www.npmjs.com/package/firebase-admin) · [source](https://github.com/firebase/firebase-admin-node) | `tests/local-smoke/auth-smoke.mjs` only — drives the privileged auth surface over `FIREBASE_AUTH_EMULATOR_HOST`; never linked or redistributed | Yes | Google's own *open-source* Admin SDK, used as a client against our server. Same precedent as `@google-cloud/firestore`: the documented, non-RE way to verify API compatibility, and explicitly permitted by `.cursor/rules/firebase-gcp-compliance.mdc`. Not vendored; installed on demand by `scripts/smoke-local-auth.sh`. |
 | `firebase` (npm, **test-only**) | ^11.0.0 | Apache-2.0 | [npm](https://www.npmjs.com/package/firebase) · [source](https://github.com/firebase/firebase-js-sdk) | `tests/local-smoke/auth-smoke.mjs` only — drives the end-user auth surface via `connectAuthEmulator()`; never linked or redistributed | Yes | Google's own *open-source* client JS SDK. Needed in addition to `firebase-admin` because the client and admin SDKs speak to different halves of Identity Toolkit (`/v1/accounts:*` and `/v1/token` vs `/v1/projects/{p}/accounts*`), so neither alone proves the surface works. Not vendored; installed on demand. |
-| `firebase-admin` (npm, **peer dependency** of `packages/fireup-admin`) | ^13.0.0 (peer); ^13.0.0 dev, exact version in `packages/fireup-admin/package-lock.json` | Apache-2.0 | [npm](https://www.npmjs.com/package/firebase-admin) · [source](https://github.com/firebase/firebase-admin-node) | `packages/fireup-admin` imports `initializeApp` and the `App` type from it; the app that installs the wrapper supplies its own copy. Never vendored, bundled or redistributed: `files` ships only first-party `dist/` | Yes | Same open-source Admin SDK as the test-only row above, now also a peer of a first-party package. The wrapper sets the documented `*_EMULATOR_HOST` variables and calls the SDK's public `initializeApp`; it reimplements no Admin API. See the #159 notes. |
+| `firebase-admin` (npm, **peer dependency** of `packages/fireup-admin`) | ^13.0.0 (peer); ^13.0.0 dev, exact version in `packages/fireup-admin/package-lock.json` | Apache-2.0 | [npm](https://www.npmjs.com/package/firebase-admin) · [source](https://github.com/firebase/firebase-admin-node) | `packages/fireup-admin` imports `initializeApp`, `getFirestore`, `getAuth` and their types from it; the app that installs the wrapper supplies its own copy. Never vendored, bundled or redistributed: `files` ships only first-party `dist/` | Yes | Same open-source Admin SDK as the test-only row above, now also a peer of a first-party package. The wrapper calls the SDK's public `initializeApp`, aims Firestore through the public `settings({ host, ssl })` and Auth through the documented `FIREBASE_AUTH_EMULATOR_HOST`; it reimplements no Admin API. See the #159 notes. |
 
 ### Phase 1 notes (#47)
 
@@ -845,13 +845,16 @@ decompiled or unpacked.
 
 A first-party TypeScript package at `packages/fireup-admin` (Apache-2.0, like
 the rest of the repository, and `"private": true`, so not published).
-`initializeFireupApp()` sets `FIRESTORE_EMULATOR_HOST`,
-`FIREBASE_AUTH_EMULATOR_HOST` and `DATASTORE_EMULATOR_HOST`, and then calls
-`firebase-admin`'s public `initializeApp({ projectId })`. Those are the
-variables Google documents on its "Connect your app to the emulator" pages. It
-refuses to start if one of those variables already names another host. It
-passes no credential and reimplements no Admin API. Every Firestore and Auth
-call after initialization is the unmodified SDK's.
+`initializeFireupApp()` calls `firebase-admin`'s public
+`initializeApp({ projectId })`. Its `firestore()` rewrites the Firestore
+client's endpoint with the public `settings({ host, ssl: false })`, which
+Google's "Connect your app to the Cloud Firestore emulator" page documents
+alongside the environment variable; no variable is set. Its `auth()` sets
+`FIREBASE_AUTH_EMULATOR_HOST`, the variable Google's "Connect your app to the
+Authentication emulator" page documents, because Admin Auth has no endpoint
+option. Each refuses to aim anything if the matching variable already names
+another host. It passes no credential and reimplements no Admin API. Every
+Firestore and Auth call is the unmodified SDK's.
 
 - **`firebase-admin`**: rowed above as a peer dependency. It was already in the
   tree as a test client.
@@ -866,7 +869,7 @@ round-trips a Firestore document and creates, reads and deletes an Auth user.
 
 | Checklist item | #159 |
 |---|---|
-| No RE of proprietary binaries | Yes — public emulator variables and the SDK's public `initializeApp` only |
+| No RE of proprietary binaries | Yes — the SDK's public `initializeApp` and Firestore `settings()`, and the public Auth emulator variable, only |
 | New deps/protos logged in this ledger | Yes — `firebase-admin` re-scoped as a peer; dev tools named above; no protos |
 | For a REST/JSON surface: public sources named | n/a — no new surface |
 | Undocumented behaviours deferred / listed unsupported | n/a — no API behaviour change |

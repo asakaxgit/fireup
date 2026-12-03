@@ -45,8 +45,8 @@ echo "==> building fireup"
 cargo build --bin fireup --manifest-path "$repo_root/Cargo.toml"
 
 # The wrapper must not be handed a host by the environment: it is the thing
-# under test, so any emulator variable already exported would either be
-# overwritten or make it refuse to start.
+# under test. With no emulator variable exported, Firestore can only reach this
+# server through the wrapper's endpoint rewrite.
 unset FIRESTORE_EMULATOR_HOST FIREBASE_AUTH_EMULATOR_HOST DATASTORE_EMULATOR_HOST
 
 echo "==> starting fireup local on 127.0.0.1:$port"

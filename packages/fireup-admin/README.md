@@ -7,46 +7,57 @@ An optional, thin helper that points Google's official
 You do not need it. The [Quickstart](../../README.md#quickstart--switch-your-app-onto-fireup)
 path — export the emulator host variables, then use `firebase-admin` or
 `@google-cloud/firestore` unchanged — stays the documented way in. This package
-exists for apps that would rather make that switch in code, in one call, and
-have it refuse a half-switched process.
+exists for apps that would rather aim their clients in code, per app, without
+exporting anything.
 
 ## What it does
 
-`initializeFireupApp()`:
+`initializeFireupApp()` calls `firebase-admin`'s `initializeApp({ projectId })`
+(default `fireup-local`, the Docker Compose `--project-id`) and returns that app
+with two accessors aimed at one Fireup `host:port` (default `127.0.0.1:4589`):
 
-1. Sets `FIRESTORE_EMULATOR_HOST`, `FIREBASE_AUTH_EMULATOR_HOST` and
-   `DATASTORE_EMULATOR_HOST` to one Fireup `host:port` (default
-   `127.0.0.1:4589`). These are the public variables Google documents for its
-   emulators; Fireup serves all three on one port.
-2. Calls `firebase-admin`'s `initializeApp({ projectId })` (default
-   `fireup-local`, the Docker Compose `--project-id`).
+- **`firestore(databaseId?)`** is `firebase-admin`'s own `getFirestore(app)`,
+  with its endpoint rewritten through the client's public
+  `settings({ host, ssl: false })`. No environment variable is set, so only this
+  app's client goes to Fireup; another app in the same process can still talk to
+  Google.
+- **`auth()`** is `firebase-admin`'s own `getAuth(app)`, after setting
+  `FIREBASE_AUTH_EMULATOR_HOST`. Admin Auth has no endpoint option: that
+  variable is its only switch, and the same switch makes it mint and accept the
+  emulator's unsigned tokens. So this one is process-wide, and it is only set
+  when you call `auth()`.
 
 That's all it does. It does not wrap, proxy or reimplement any Admin API, and it
-passes no credential. You call `getFirestore(app)` and `getAuth(app)` from
-`firebase-admin` yourself.
+passes no credential: neither client asks for one once aimed at Fireup.
 
-It throws before initializing anything if one of those variables already names
-a different host. A process whose Firestore goes to Fireup while its Auth
+Each accessor throws, and aims nothing, if `FIRESTORE_EMULATOR_HOST` or
+`FIREBASE_AUTH_EMULATOR_HOST` already names a different host. The Firestore
+client lets that variable win over `settings({ host })`, so the rewrite would
+silently not apply, and a process whose Firestore goes to Fireup while its Auth
 still goes to `localhost:9099` (or to production) fails in ways that look like
 Fireup bugs.
 
 ```ts
-import { getAuth } from 'firebase-admin/auth';
-import { getFirestore } from 'firebase-admin/firestore';
 import { initializeFireupApp } from 'fireup-admin';
 
-const app = initializeFireupApp({ projectId: 'fireup-local' }); // host defaults to 127.0.0.1:4589
-const db = getFirestore(app);
+const fireup = initializeFireupApp({ projectId: 'fireup-local' }); // host defaults to 127.0.0.1:4589
+const db = fireup.firestore();
 await db.doc('demo/hello').set({ ok: true });
 
-const user = await getAuth(app).createUser({ email: 'dev@example.com' });
+const user = await fireup.auth().createUser({ email: 'dev@example.com' });
 ```
 
-| Export | Does |
+Call `fireup.firestore()` before the first use of that database through
+`getFirestore(fireup.app)`: a Firestore client's endpoint is fixed once it has
+been used, and the client throws if you try to change it later. After that,
+`getFirestore(fireup.app)` returns the same aimed client.
+
+| `initializeFireupApp({ host?, projectId?, appName? })` returns | |
 |---|---|
-| `initializeFireupApp({ host?, projectId?, appName? })` | Sets the variables, then `initializeApp`. Returns the `App`. |
-| `applyFireupEmulatorEnv(host?, env?)` | Only sets the variables (default `process.env`), with the same conflict check. |
-| `fireupEmulatorEnv(host?)` | Returns the variables without setting them, e.g. for a child process's `env`. |
+| `app` | The `firebase-admin` `App`. |
+| `host` | The Fireup `host:port`. |
+| `firestore(databaseId?)` | `getFirestore(app, databaseId)`, endpoint set to `host`. |
+| `auth()` | `getAuth(app)`, with `FIREBASE_AUTH_EMULATOR_HOST` set to `host`. |
 
 `host` is `host:port` with no scheme (`localhost:4589`, `[::1]:4589`). A
 scheme or a missing port throws. The SDKs add their own scheme.

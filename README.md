@@ -126,8 +126,9 @@ console.log(snap.data())
 
 **Optional:** if you would rather switch in code than in the shell,
 [`packages/fireup-admin`](packages/fireup-admin/README.md) is a thin helper.
-`initializeFireupApp()` sets the three variables above, refuses one already
-aimed elsewhere, and calls `firebase-admin`'s own `initializeApp`. After that,
+`initializeFireupApp()` calls `firebase-admin`'s own `initializeApp` and
+rewrites its Firestore client's endpoint to Fireup, with no variable exported.
+Auth still uses `FIREBASE_AUTH_EMULATOR_HOST`, its only switch. After that,
 every call is the Admin SDK's own. You don't need it; the official clients above
 remain the documented path.
 
