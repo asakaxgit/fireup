@@ -1,5 +1,5 @@
 // Unit tests for the wiring alone: no server, no network. What the Admin SDK
-// then does with the variables is test/local.test.mjs's job.
+// then does with the variables is test/local.test.ts's job.
 
 import { strict as assert } from 'node:assert';
 import { afterEach, beforeEach, describe, it } from 'node:test';
@@ -81,7 +81,7 @@ describe('applyFireupEmulatorEnv', () => {
 });
 
 describe('initializeFireupApp', () => {
-  let saved;
+  let saved: Record<string, string | undefined>;
 
   beforeEach(() => {
     saved = Object.fromEntries(FIREUP_EMULATOR_ENV_VARS.map((name) => [name, process.env[name]]));

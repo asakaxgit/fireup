@@ -8,7 +8,7 @@
 import { strict as assert } from 'node:assert';
 import { after, before, describe, it } from 'node:test';
 
-import { deleteApp } from 'firebase-admin/app';
+import { type App, deleteApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { getFirestore } from 'firebase-admin/firestore';
 
@@ -22,7 +22,7 @@ assert.ok(host, 'FIREUP_ADMIN_TEST_HOST must name a running fireup local');
 assert.ok(projectId, 'FIREUP_ADMIN_TEST_PROJECT_ID must match its --project-id');
 
 describe('firebase-admin through initializeFireupApp', () => {
-  let app;
+  let app: App;
 
   before(() => {
     app = initializeFireupApp({ host, projectId, appName: 'fireup-admin-local-test' });
