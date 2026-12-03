@@ -39,7 +39,12 @@ export interface FireupAppOptions {
 // `host:port`, where host is a name, an IPv4 address or a bracketed IPv6
 // address. The SDKs prepend their own scheme, so `http://…` would become
 // `http://http://…` in one client and a DNS failure in another.
-const HOST_PORT = /^(?:\[[0-9A-Fa-f:.]+\]|[^\s:/[\]]+):(\d{1,5})$/;
+//
+// Names are an allow-list of hostname characters, not "anything but `:/`":
+// the Auth client pastes the value into a URL template, so `localhost?x:4589`,
+// `localhost#x:4589` or `user@localhost:4589` would match the variables yet
+// send requests to port 80 or another host.
+const HOST_PORT = /^(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+):(\d{1,5})$/;
 
 const parseHost = (host: string): string => {
   const match = HOST_PORT.exec(host);

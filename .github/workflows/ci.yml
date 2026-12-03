@@ -384,7 +384,8 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          # firebase-admin 13's `@firebase/database-compat` requires >=24.12.
+          node-version: 24
           cache: npm
           cache-dependency-path: packages/fireup-admin/package-lock.json
 

@@ -34,6 +34,20 @@ describe('fireupEmulatorEnv', () => {
       assert.throws(() => fireupEmulatorEnv(host), /host must be "host:port"/, host);
     }
   });
+
+  it('rejects URL delimiters and userinfo that would retarget the Auth URL', () => {
+    for (const host of [
+      'localhost?x:4589',
+      'localhost#x:4589',
+      'localhost\\x:4589',
+      'user@localhost:4589',
+      'user:pw@localhost:4589',
+      'localhost%2F:4589',
+      'local host:4589',
+    ]) {
+      assert.throws(() => fireupEmulatorEnv(host), /host must be "host:port"/, host);
+    }
+  });
 });
 
 describe('applyFireupEmulatorEnv', () => {
