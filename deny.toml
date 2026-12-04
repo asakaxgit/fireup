@@ -207,7 +207,7 @@ unsound = "all"
 # oracle fixtures could land. chrono was a direct dependency and also came in as
 # `tokio-postgres (with-chrono-0_4) -> postgres-types -> chrono`, and the
 # advisory has no patched version, so no `cargo update` could clear it. The
-# jiff migration (PR #JIFF_PR) replaced chrono throughout, moved tokio-postgres
+# jiff migration (PR #163) replaced chrono throughout, moved tokio-postgres
 # to `with-jiff-0_2`, took chrono out of the graph, and removed the entry.
 #
 # RUSTSEC-2024-0449 (`unsafe-libyaml` unmaintained) is deliberately *not* here

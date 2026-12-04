@@ -125,7 +125,7 @@
 //!    `advisory-db/crates/async-trait/` is empty.
 //!
 //! 8. **No chrono.** RUSTSEC-2026-0543 marks every chrono release unmaintained
-//!    with no patched version, so the fix was leaving it (PR #JIFF_PR, to jiff),
+//!    with no patched version, so the fix was leaving it (PR #163, to jiff),
 //!    not a bump. It can come back through one word: tokio-postgres's
 //!    `with-chrono-0_4` feature, or any new dependency that enables chrono by
 //!    default. `cargo deny` catches that only until someone adds the advisory
@@ -3235,7 +3235,7 @@ fn the_committed_lock_has_no_chrono() {
 #[test]
 fn deny_toml_no_longer_accepts_the_chrono_advisory() {
     let deny = repo_file("deny.toml");
-    let fixed_by = "PR #JIFF_PR's move to jiff";
+    let fixed_by = "PR #163's move to jiff";
     if let Err(reason) = check_advisory_not_reaccepted(&deny, "RUSTSEC-2026-0543", fixed_by) {
         panic!("{reason}");
     }

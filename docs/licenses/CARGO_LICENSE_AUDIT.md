@@ -207,7 +207,7 @@ PR #142 accepted `RUSTSEC-2026-0543` (`chrono` is unmaintained, informational).
 chrono 0.4.45 was a direct dependency and also came in as
 `fireup -> tokio-postgres (with-chrono-0_4) -> postgres-types -> chrono`. The
 advisory has no patched release, so no `cargo update` could clear it; the fix
-was replacing chrono. PR #JIFF_PR moved first-party code to jiff, one of the
+was replacing chrono. PR #163 moved first-party code to jiff, one of the
 replacements the advisory recommends, switched tokio-postgres to
 `with-jiff-0_2`, took chrono out of the resolved graph, and deleted the entry in
 the same change.
