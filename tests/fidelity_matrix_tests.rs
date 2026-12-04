@@ -1679,15 +1679,14 @@ const JOB_CONDITION_KEYS: &[&str] = &["if", "continue-on-error", "needs"];
 /// the gate script means the step's exit status may no longer be the script's.
 const SHELL_OPERATOR_CHARS: &[char] = &['|', '&', ';', '<', '>', '(', ')', '`'];
 
-/// The live `if:` / `continue-on-error:` / `needs:` on the job containing the
-/// step that opens at line `step_start`.
+/// The line that names the job containing the step that opens at line
+/// `step_start`, and the column that job's keys sit at.
 ///
 /// Walks up from the step to its `steps:` key, takes that key's indentation as
-/// the job's key indentation, and reads the job's own keys from the line that
-/// names the job. `Err` when that shape is not there, rather than reporting an
-/// empty, passing list for a layout this reader does not understand.
-fn job_conditions(ci: &str, step_start: usize) -> Result<Vec<StepCondition>, String> {
-    let lines: Vec<&str> = ci.lines().collect();
+/// the job's key indentation, and takes the first line left of it as the job's.
+/// `Err` when that shape is not there, rather than guessing at a layout this
+/// reader does not understand.
+fn owning_job(lines: &[&str], step_start: usize) -> Result<(usize, usize), String> {
     let step_indent = indent_of(lines[step_start]);
 
     let steps_at = (0..step_start)
@@ -1707,6 +1706,14 @@ fn job_conditions(ci: &str, step_start: usize) -> Result<Vec<StepCondition>, Str
             !bare.trim().is_empty() && indent_of(lines[at]) < key_indent
         })
         .ok_or("the gate step's `steps:` key belongs to no job")?;
+    Ok((job_at, key_indent))
+}
+
+/// The live `if:` / `continue-on-error:` / `needs:` on the job containing the
+/// step that opens at line `step_start`, read from the job's own keys.
+fn job_conditions(ci: &str, step_start: usize) -> Result<Vec<StepCondition>, String> {
+    let lines: Vec<&str> = ci.lines().collect();
+    let (job_at, key_indent) = owning_job(&lines, step_start)?;
     let job_indent = indent_of(lines[job_at]);
 
     let mut conditions = Vec::new();
@@ -2140,5 +2147,333 @@ mod fidelity_gate_controls {
     fn a_missing_gate_step_fails_closed() {
         let ci = ci_with("", "").replace(FIDELITY_GATE_COMMAND, "true");
         assert!(fidelity_gate_is_unconditional(&ci).is_err());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The name the required check binds to
+// ---------------------------------------------------------------------------
+//
+// Branch protection requires the gate by its check name, and a job's check is
+// named by its `name:` -- by its id when it has none. The guard above follows
+// the gate command into whichever job runs it, so it holds however that job is
+// named; the protection does not follow. Renaming the gate job leaves the
+// required check waiting on a name nothing reports, so every merge blocks.
+// Renaming it and giving another job the old name moves the requirement onto a
+// job that runs no gate, and a fidelity regression merges green. A second job
+// carrying the name beside the gate is the same hole: the requirement is met by
+// name alone, so either job's report can stand for it. Every workflow file is
+// read, not only `ci.yml`, because the requirement does not care which workflow
+// reports the name.
+
+/// The check branch protection requires on `main`: the gate job's `name:`.
+const FIDELITY_GATE_CHECK_NAME: &str = "fidelity smoke gate (official SDKs)";
+
+/// `(job id, check name)` for every job in the workflow `text` from `file`: the
+/// job's `name:`, or its id when it has none. `Err` when the file does not load
+/// or a `name:` is not a string, rather than skipping a job it cannot read.
+fn check_names(file: &str, text: &str) -> Result<Vec<(String, String)>, String> {
+    let documents = Yaml::load_from_str(text)
+        .map_err(|error| format!("{file} does not load as YAML ({error})"))?;
+    let jobs = documents
+        .first()
+        .and_then(|workflow| workflow.as_mapping())
+        .and_then(|workflow| {
+            workflow
+                .iter()
+                .find(|(key, _)| key.as_str() == Some("jobs"))
+        })
+        .and_then(|(_, jobs)| jobs.as_mapping())
+        .ok_or_else(|| format!("{file} has no `jobs:` mapping"))?;
+
+    let mut names = Vec::new();
+    for (id, job) in jobs {
+        let id = id
+            .as_str()
+            .ok_or_else(|| format!("{file} has a job whose id is not a string"))?;
+        let name = job
+            .as_mapping()
+            .and_then(|job| job.iter().find(|(key, _)| key.as_str() == Some("name")))
+            .map(|(_, name)| name);
+        let check = match name {
+            None => id,
+            Some(name) => name.as_str().ok_or_else(|| {
+                format!(
+                    "{file} job `{id}` has a `name:` that is not a string, so this reader \
+                     cannot tell which check it reports. Write it as text."
+                )
+            })?,
+        };
+        // A matrix appends its values to every check the job reports -- unless
+        // the name holds an expression, which the caller refuses anyway.
+        let field = |key: &str| {
+            job.as_mapping()
+                .and_then(|map| map.iter().find(|(k, _)| k.as_str() == Some(key)))
+                .map(|(_, value)| value)
+        };
+        let matrixed = field("strategy")
+            .and_then(|strategy| strategy.as_mapping())
+            .is_some_and(|strategy| strategy.iter().any(|(k, _)| k.as_str() == Some("matrix")));
+        let check = if matrixed {
+            format!("{check} (<matrix values>)")
+        } else {
+            check.to_string()
+        };
+        names.push((id.to_string(), check));
+    }
+    Ok(names)
+}
+
+/// `Err` naming the hole unless the job running the fidelity gate in `ci`
+/// reports `FIDELITY_GATE_CHECK_NAME` and no other job -- in `ci` or in any of
+/// the `(file, text)` workflows in `elsewhere` -- reports it or might.
+fn the_gate_owns_its_check_name(ci: &str, elsewhere: &[(&str, &str)]) -> Result<(), String> {
+    let missing = format!(
+        "ci.yml runs no `{FIDELITY_GATE_COMMAND}`, so the required check \
+         `{FIDELITY_GATE_CHECK_NAME}` is bound to no gate. Restore the `fidelity` job's \
+         gate step, or point FIDELITY_GATE_COMMAND at wherever it moved."
+    );
+    let (start, _) = step_conditions(ci, FIDELITY_GATE_COMMAND, &missing)?;
+    let lines: Vec<&str> = ci.lines().collect();
+    let (job_at, _) = owning_job(&lines, start)?;
+    let job_line = without_comment(lines[job_at]).trim();
+    if !plain_key(job_line) {
+        return Err(unreadable_key("ci.yml's jobs mapping", job_line));
+    }
+    let gate = unquote(job_line.trim_end_matches(':').trim_end());
+
+    let mut gate_seen = false;
+    for (file, text) in std::iter::once(("ci.yml", ci)).chain(elsewhere.iter().copied()) {
+        for (id, check) in check_names(file, text)? {
+            if file == "ci.yml" && id == gate {
+                gate_seen = true;
+                if check != FIDELITY_GATE_CHECK_NAME {
+                    return Err(format!(
+                        "the job running the fidelity gate, `{gate}`, reports its check as \
+                         `{check}`, but branch protection requires `{FIDELITY_GATE_CHECK_NAME}`. \
+                         Renamed alone, the required check waits on a name nothing reports \
+                         and every merge blocks; renamed while another job takes the old \
+                         name, the requirement moves onto a job that runs no gate and a \
+                         fidelity regression merges green. Keep `name: \
+                         {FIDELITY_GATE_CHECK_NAME}` on the gate job, or rename the required \
+                         check in branch protection and FIDELITY_GATE_CHECK_NAME with it."
+                    ));
+                }
+            } else if check.trim().eq_ignore_ascii_case(FIDELITY_GATE_CHECK_NAME) {
+                return Err(format!(
+                    "{file} job `{id}` reports a check named `{check}`, the name branch \
+                     protection requires of the fidelity gate, and it runs no gate. The \
+                     requirement is met by name alone, so this job's report can stand in for \
+                     the gate's and a fidelity regression merges green. Only the job running \
+                     `{FIDELITY_GATE_COMMAND}` may carry that name; give `{id}` another."
+                ));
+            } else if check.contains("${{") {
+                return Err(format!(
+                    "{file} job `{id}` builds its check name from an expression: `{check}`. \
+                     It can evaluate to `{FIDELITY_GATE_CHECK_NAME}`, the name branch \
+                     protection requires of the fidelity gate, and this reader cannot tell \
+                     whether it does -- a job that runs no gate would then satisfy the \
+                     requirement. Write the name as plain text."
+                ));
+            }
+        }
+    }
+    if !gate_seen {
+        return Err(format!(
+            "the job line `{job_line}` above the fidelity gate step names no job under \
+             ci.yml's `jobs:`, so this reader cannot tell which check the gate reports."
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn the_fidelity_gate_owns_its_required_check_name() {
+    let workflows = repo_root().join(".github/workflows");
+    let ci = read(&workflows.join("ci.yml"));
+    let mut elsewhere = Vec::new();
+    for entry in std::fs::read_dir(&workflows).expect("read .github/workflows") {
+        let path = entry.expect("read a workflow entry").path();
+        let file = path.file_name().unwrap().to_string_lossy().into_owned();
+        let yaml = file.ends_with(".yml") || file.ends_with(".yaml");
+        if yaml && file != "ci.yml" {
+            elsewhere.push((format!(".github/workflows/{file}"), read(&path)));
+        }
+    }
+    assert!(!elsewhere.is_empty(), "found no workflow besides ci.yml");
+    let elsewhere: Vec<(&str, &str)> = elsewhere
+        .iter()
+        .map(|(file, text)| (file.as_str(), text.as_str()))
+        .collect();
+    if let Err(why) = the_gate_owns_its_check_name(&ci, &elsewhere) {
+        panic!("{why}");
+    }
+}
+
+#[cfg(test)]
+mod required_check_name_controls {
+    use super::*;
+
+    /// A gate job named `gate_name` beside an `other` job whose keys are `other`.
+    fn ci_with(gate_name: &str, other: &str) -> String {
+        format!(
+            "jobs:\n  fidelity:\n{gate_name}    runs-on: ubuntu-latest\n    steps:\n      \
+             - name: Fidelity regression gate\n        run: {FIDELITY_GATE_COMMAND}\n  \
+             other:\n{other}    runs-on: ubuntu-latest\n    steps:\n      - run: true\n"
+        )
+    }
+
+    fn named(name: &str) -> String {
+        format!("    name: {name}\n")
+    }
+
+    fn shipped_ci() -> String {
+        read(&repo_root().join(".github/workflows/ci.yml"))
+    }
+
+    #[test]
+    fn the_pinned_name_on_the_gate_alone_passes() {
+        let ci = ci_with(&named(FIDELITY_GATE_CHECK_NAME), &named("something else"));
+        assert_eq!(the_gate_owns_its_check_name(&ci, &[]), Ok(()));
+        let quoted = ci_with(&named(&format!("'{FIDELITY_GATE_CHECK_NAME}'")), "");
+        assert_eq!(the_gate_owns_its_check_name(&quoted, &[]), Ok(()));
+    }
+
+    #[test]
+    fn renaming_the_gate_job_is_caught() {
+        for gate in [named("fidelity gate"), String::new()] {
+            let verdict = the_gate_owns_its_check_name(&ci_with(&gate, ""), &[]);
+            assert!(
+                verdict.is_err_and(|why| why.contains("reports its check as")),
+                "{gate:?} passed"
+            );
+        }
+    }
+
+    #[test]
+    fn a_matrix_on_the_gate_job_is_caught() {
+        // The matrix renames the check to `<name> (a)`, `<name> (b)`.
+        let matrix = format!(
+            "    name: {FIDELITY_GATE_CHECK_NAME}\n    strategy:\n      matrix:\n        \
+             store: [a, b]\n"
+        );
+        let verdict = the_gate_owns_its_check_name(&ci_with(&matrix, ""), &[]);
+        assert!(
+            verdict.is_err_and(|why| why.contains("(<matrix values>)`")),
+            "a matrixed gate job passed"
+        );
+        let unmatrixed = format!(
+            "    name: {FIDELITY_GATE_CHECK_NAME}\n    strategy:\n      fail-fast: false\n"
+        );
+        assert_eq!(
+            the_gate_owns_its_check_name(&ci_with(&unmatrixed, ""), &[]),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn renaming_the_gate_and_handing_its_name_to_a_dummy_is_caught() {
+        let ci = ci_with(&named("fidelity gate"), &named(FIDELITY_GATE_CHECK_NAME));
+        let verdict = the_gate_owns_its_check_name(&ci, &[]);
+        assert!(
+            verdict.is_err_and(
+                |why| why.contains("reports its check as") || why.contains("runs no gate")
+            ),
+            "rename plus dummy passed"
+        );
+    }
+
+    #[test]
+    fn a_second_job_carrying_the_name_is_caught() {
+        for other in [
+            named(FIDELITY_GATE_CHECK_NAME),
+            named(&format!("\"{FIDELITY_GATE_CHECK_NAME}\"")),
+            named(&FIDELITY_GATE_CHECK_NAME.to_uppercase()),
+            format!("    name: &n {FIDELITY_GATE_CHECK_NAME}\n"),
+        ] {
+            let ci = ci_with(&named(FIDELITY_GATE_CHECK_NAME), &other);
+            let verdict = the_gate_owns_its_check_name(&ci, &[]);
+            assert!(
+                verdict.is_err_and(|why| why.contains("job `other` reports a check named")),
+                "{other:?} passed"
+            );
+        }
+    }
+
+    #[test]
+    fn a_job_in_another_workflow_carrying_the_name_is_caught() {
+        let ci = ci_with(&named(FIDELITY_GATE_CHECK_NAME), "");
+        let dummy = format!(
+            "jobs:\n  dummy:\n    name: {FIDELITY_GATE_CHECK_NAME}\n    runs-on: ubuntu-latest\n    \
+             steps:\n      - run: true\n"
+        );
+        let verdict = the_gate_owns_its_check_name(&ci, &[("other.yml", &dummy)]);
+        assert!(
+            verdict.is_err_and(|why| why.contains("other.yml job `dummy` reports a check named")),
+            "a dummy in another workflow passed"
+        );
+    }
+
+    #[test]
+    fn a_name_built_from_an_expression_is_caught() {
+        let ci = ci_with(
+            &named(FIDELITY_GATE_CHECK_NAME),
+            &named("${{ vars.GATE_NAME }}"),
+        );
+        let verdict = the_gate_owns_its_check_name(&ci, &[]);
+        assert!(
+            verdict.is_err_and(|why| why.contains("builds its check name from an expression")),
+            "an expression name passed"
+        );
+    }
+
+    #[test]
+    fn a_name_that_is_not_a_string_fails_closed() {
+        let ci = ci_with(&named(FIDELITY_GATE_CHECK_NAME), &named("[a, b]"));
+        let verdict = the_gate_owns_its_check_name(&ci, &[]);
+        assert!(verdict.is_err_and(|why| why.contains("is not a string")));
+    }
+
+    #[test]
+    fn the_shipped_ci_yml_passes_and_its_mutations_do_not() {
+        let ci = shipped_ci();
+        assert_eq!(the_gate_owns_its_check_name(&ci, &[]), Ok(()));
+
+        let pinned = format!("    name: {FIDELITY_GATE_CHECK_NAME}\n");
+        assert_eq!(ci.matches(&pinned).count(), 1, "the gate's name line moved");
+        let renamed = ci.replace(&pinned, "    name: fidelity gate\n");
+        assert!(
+            the_gate_owns_its_check_name(&renamed, &[])
+                .is_err_and(|why| why.contains("reports its check as `fidelity gate`")),
+            "renaming the shipped gate job passed"
+        );
+
+        // Rename the gate, then hand its old name to the `deny` job, which runs
+        // no gate.
+        let deny = "    name: supply chain (cargo deny)\n";
+        assert_eq!(
+            ci.matches(deny).count(),
+            1,
+            "the deny job's name line moved"
+        );
+        let swapped = renamed.replace(deny, &pinned);
+        assert!(
+            the_gate_owns_its_check_name(&swapped, &[]).is_err(),
+            "rename plus dummy on the shipped ci.yml passed"
+        );
+
+        let duplicated = ci.replace(deny, &pinned);
+        assert!(
+            the_gate_owns_its_check_name(&duplicated, &[])
+                .is_err_and(|why| why.contains("job `deny` reports a check named")),
+            "a duplicate name on the shipped ci.yml passed"
+        );
+    }
+
+    #[test]
+    fn a_missing_gate_step_fails_closed() {
+        let ci =
+            ci_with(&named(FIDELITY_GATE_CHECK_NAME), "").replace(FIDELITY_GATE_COMMAND, "true");
+        assert!(the_gate_owns_its_check_name(&ci, &[]).is_err());
     }
 }
