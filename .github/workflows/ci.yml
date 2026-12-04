@@ -282,7 +282,8 @@ jobs:
   # the in-memory one is exactly the regression to catch.
   #
   # This job is a required status check on `main`, by its `name:` below — so
-  # renaming it unbinds the requirement. And neither the job nor the gate step
+  # renaming it unbinds the requirement, and any other job carrying that name,
+  # in any workflow, can satisfy it without running the gate. And neither the job nor the gate step
   # may carry an `if:` or `continue-on-error:` that switches it off, and the job
   # takes no `needs:`: a skipped job satisfies a required check. The gate step's
   # `run:` is the gate script alone, with no `${{ }}` in it, so nothing
