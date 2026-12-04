@@ -12,7 +12,6 @@ use crate::data_importer::type_mapper::DataTypeMapper;
 use serde_json::{Value, Map};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
-use chrono::DateTime;
 
 /// Result of document transformation process
 #[derive(Debug, Clone)]
@@ -470,8 +469,8 @@ impl DocumentTransformer {
             
             (PostgreSQLType::Timestamp, Value::String(s)) => {
                 // Try to parse timestamp string
-                if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-                    Ok(Value::String(dt.to_rfc3339()))
+                if let Some((datetime, offset)) = crate::time::parse_rfc3339(s) {
+                    Ok(Value::String(crate::time::format_rfc3339(datetime, offset)))
                 } else {
                     warnings.push(format!("Invalid timestamp format: {}", s));
                     Ok(value.clone())
@@ -882,7 +881,6 @@ mod tests {
     use super::*;
     use crate::types::*;
     use serde_json::json;
-    use chrono::Utc;
 
     fn create_test_schema() -> NormalizedSchema {
         let mut schema = NormalizedSchema {
@@ -891,7 +889,7 @@ mod tests {
             constraints: vec![],
             warnings: vec![],
             metadata: SchemaMetadata {
-                generated_at: Utc::now(),
+                generated_at: jiff::Timestamp::now(),
                 source_analysis_id: Uuid::new_v4(),
                 version: "1.0".to_string(),
                 table_count: 0,

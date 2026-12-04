@@ -916,7 +916,7 @@ fn create_basic_schema_from_analysis(analysis: &types::SchemaAnalysis) -> Result
         warnings: vec![],
         metadata: SchemaMetadata {
             version: "1.0".to_string(),
-            generated_at: chrono::Utc::now(),
+            generated_at: jiff::Timestamp::now(),
             source_analysis_id: uuid::Uuid::new_v4(),
             table_count,
             relationship_count: 0,

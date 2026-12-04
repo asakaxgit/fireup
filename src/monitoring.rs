@@ -4,7 +4,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Serialize, Deserialize};
 use tracing::{info, warn, error, debug};
 use uuid::Uuid;
@@ -70,8 +70,8 @@ pub struct PerformanceMetric {
     pub operation_id: String,
     pub operation_name: String,
     pub status: OperationStatus,
-    pub start_time: DateTime<Utc>,
-    pub end_time: Option<DateTime<Utc>>,
+    pub start_time: Timestamp,
+    pub end_time: Option<Timestamp>,
     pub duration_ms: Option<u64>,
     pub records_processed: Option<u64>,
     pub throughput: Option<f64>, // records per second
@@ -82,7 +82,7 @@ pub struct PerformanceMetric {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEntry {
     pub id: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub operation_type: AuditOperationType,
     pub resource_type: String,
     pub resource_id: String,
@@ -109,7 +109,7 @@ pub struct SystemStats {
 pub struct OperationTracker {
     pub operation_id: String,
     pub operation_name: String,
-    pub start_time: DateTime<Utc>,
+    pub start_time: Timestamp,
     pub metadata: Arc<Mutex<HashMap<String, String>>>,
     pub monitoring_system: Arc<MonitoringSystem>,
 }
@@ -117,8 +117,8 @@ pub struct OperationTracker {
 impl OperationTracker {
     /// Mark operation as successfully completed
     pub async fn complete_success(&self) -> Result<(), String> {
-        let duration = Utc::now().signed_duration_since(self.start_time);
-        let duration_ms = duration.num_milliseconds() as u64;
+        let duration = Timestamp::now().duration_since(self.start_time);
+        let duration_ms = duration.as_millis() as u64;
         
         info!(
             operation_id = %self.operation_id,
@@ -138,8 +138,8 @@ impl OperationTracker {
     
     /// Mark operation as failed
     pub async fn complete_failure(&self, error: &str) -> Result<(), String> {
-        let duration = Utc::now().signed_duration_since(self.start_time);
-        let duration_ms = duration.num_milliseconds() as u64;
+        let duration = Timestamp::now().duration_since(self.start_time);
+        let duration_ms = duration.as_millis() as u64;
         
         error!(
             operation_id = %self.operation_id,
@@ -358,7 +358,7 @@ impl MonitoringSystem {
     /// Start tracking a new operation
     pub async fn start_operation(&self, operation_name: &str) -> OperationTracker {
         let operation_id = Uuid::new_v4().to_string();
-        let start_time = Utc::now();
+        let start_time = Timestamp::now();
         
         if self.config.enable_performance_tracking {
             let metric = PerformanceMetric {
@@ -413,7 +413,7 @@ impl MonitoringSystem {
         
         if let Some(mut metric) = metric {
             metric.status = status;
-            metric.end_time = Some(Utc::now());
+            metric.end_time = Some(Timestamp::now());
             metric.duration_ms = duration_ms;
             
             // Calculate throughput if records were processed
@@ -470,7 +470,7 @@ impl MonitoringSystem {
         
         let entry = AuditEntry {
             id: Uuid::new_v4().to_string(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             operation_type: operation_type.clone(),
             resource_type: resource_type.to_string(),
             resource_id: resource_id.to_string(),

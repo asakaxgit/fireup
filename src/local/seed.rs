@@ -289,11 +289,8 @@ fn seed_timestamp(source: &FirestoreDocument) -> Timestamp {
         .metadata
         .updated_at
         .or(source.metadata.created_at)
-        .unwrap_or_else(chrono::Utc::now);
-    Timestamp {
-        seconds: moment.timestamp(),
-        nanos: moment.timestamp_subsec_nanos() as i32,
-    }
+        .unwrap_or_else(jiff::Timestamp::now);
+    crate::time::to_proto(moment)
 }
 
 fn convert_fields(
@@ -848,9 +845,7 @@ mod tests {
     fn the_export_timestamp_is_used_when_the_export_carried_one() {
         let mut source = document("users", "alice");
         source.metadata.updated_at = Some(
-            chrono::DateTime::parse_from_rfc3339("2024-05-01T12:00:00Z")
-                .expect("valid")
-                .with_timezone(&chrono::Utc),
+            "2024-05-01T12:00:00Z".parse().expect("valid"),
         );
 
         let (mapped, _) = collect(&[source]);

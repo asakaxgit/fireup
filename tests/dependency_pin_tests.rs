@@ -124,6 +124,16 @@
 //!    RUSTSEC-2026-0384, so it gives exit 1 for two reasons at once, while
 //!    `advisory-db/crates/async-trait/` is empty.
 //!
+//! 8. **No chrono.** RUSTSEC-2026-0543 marks every chrono release unmaintained
+//!    with no patched version, so the fix was leaving it (PR #JIFF_PR, to jiff),
+//!    not a bump. It can come back through one word: tokio-postgres's
+//!    `with-chrono-0_4` feature, or any new dependency that enables chrono by
+//!    default. `cargo deny` catches that only until someone adds the advisory
+//!    back to `ignore` along with the crate, and `unused-ignored-advisory`
+//!    cannot object to an entry that matches something. So this checks both
+//!    halves: chrono is absent from `Cargo.lock`, and `deny.toml` has no live
+//!    entry for the advisory.
+//!
 //! Reading `Cargo.lock` as text rather than running `cargo metadata` is
 //! deliberate: it keeps the test free of a toml dependency and of a subprocess,
 //! and the two fields it wants (`name`, `version`) are the first two lines of
@@ -276,24 +286,38 @@ fn check_h2_is_patched(versions: &Versions) -> Result<(), String> {
     Ok(())
 }
 
-/// `Err` if `deny.toml` carries a live `ignore` entry for the h2 advisory.
+/// `Err` if `deny.toml` carries a live `ignore` entry for `advisory`, which
+/// `fixed_by` fixed.
 ///
 /// The prose above `ignore` names the advisory on purpose, as history, so only
 /// an entry outside a comment counts as a live acceptance.
-fn check_advisory_not_reaccepted(deny: &str) -> Result<(), String> {
+fn check_advisory_not_reaccepted(deny: &str, advisory: &str, fixed_by: &str) -> Result<(), String> {
     for line in deny.lines() {
         let code = line.split('#').next().unwrap_or("");
-        if code.contains("RUSTSEC-2026-0258") {
+        if code.contains(advisory) {
             return Err(format!(
-                "deny.toml accepts RUSTSEC-2026-0258 again: {}\n\
-                 The tonic 0.13 / prost 0.13 migration (SAK-220) fixed it. If \
-                 the advisory is back, fix the dependency rather than \
-                 re-accepting it.",
+                "deny.toml accepts {advisory} again: {}\n\
+                 {fixed_by} fixed it. If the advisory is back, fix the \
+                 dependency rather than re-accepting it.",
                 line.trim()
             ));
         }
     }
     Ok(())
+}
+
+/// `Err` if `chrono` is anywhere in the lock file (RUSTSEC-2026-0543).
+fn check_chrono_is_absent(versions: &Versions) -> Result<(), String> {
+    match versions.get("chrono") {
+        None => Ok(()),
+        Some(resolved) => Err(format!(
+            "chrono {} is back in Cargo.lock. RUSTSEC-2026-0543 marks every \
+             chrono release unmaintained, and Fireup moved to jiff to clear \
+             it. `cargo tree -i chrono` names what pulled it in; tokio-postgres \
+             takes `with-jiff-0_2`, not `with-chrono-0_4`.",
+            resolved.join(", ")
+        )),
+    }
 }
 
 /// `Err` unless `[advisories] unmaintained` is set to `"all"`.
@@ -3194,7 +3218,25 @@ fn the_committed_lock_has_h2_at_or_above_the_patched_version() {
 
 #[test]
 fn deny_toml_no_longer_accepts_the_h2_advisory() {
-    if let Err(reason) = check_advisory_not_reaccepted(&repo_file("deny.toml")) {
+    let deny = repo_file("deny.toml");
+    let fixed_by = "PR #81's tonic 0.13 / prost 0.13 migration";
+    if let Err(reason) = check_advisory_not_reaccepted(&deny, "RUSTSEC-2026-0258", fixed_by) {
+        panic!("{reason}");
+    }
+}
+
+#[test]
+fn the_committed_lock_has_no_chrono() {
+    if let Err(reason) = check_chrono_is_absent(&committed_lock()) {
+        panic!("{reason}");
+    }
+}
+
+#[test]
+fn deny_toml_no_longer_accepts_the_chrono_advisory() {
+    let deny = repo_file("deny.toml");
+    let fixed_by = "PR #JIFF_PR's move to jiff";
+    if let Err(reason) = check_advisory_not_reaccepted(&deny, "RUSTSEC-2026-0543", fixed_by) {
         panic!("{reason}");
     }
 }
@@ -3941,13 +3983,24 @@ mod negative_controls {
     }
 
     #[test]
+    fn a_lock_that_resolves_chrono_fails() {
+        assert!(check_chrono_is_absent(&parse_lock(&lock_with(GOOD))).is_ok());
+
+        let mut packages = GOOD.to_vec();
+        packages.push(("chrono", "0.4.45"));
+        let error = check_chrono_is_absent(&parse_lock(&lock_with(&packages)))
+            .expect_err("chrono in the lock must fail");
+        assert!(error.contains("0.4.45"), "{error}");
+    }
+
+    #[test]
     fn a_reaccepted_advisory_fails_but_the_comment_about_it_does_not() {
         let live = r#"
 ignore = [
   { id = "RUSTSEC-2026-0258", reason = "it came back" },
 ]
 "#;
-        assert!(check_advisory_not_reaccepted(live).is_err());
+        assert!(check_advisory_not_reaccepted(live, "RUSTSEC-2026-0258", "the fix").is_err());
 
         // The committed file explains the history in prose. That must stay legal,
         // or the next person cannot write down why the entry is gone.
@@ -3955,11 +4008,11 @@ ignore = [
 # There was one entry here: RUSTSEC-2026-0258 ("h2 unbounded empty DATA frames").
 ignore = []
 "#;
-        assert!(check_advisory_not_reaccepted(history).is_ok());
+        assert!(check_advisory_not_reaccepted(history, "RUSTSEC-2026-0258", "the fix").is_ok());
 
         // Including when the comment trails a line of real config.
         let trailing = r#"ignore = []  # was RUSTSEC-2026-0258, fixed by SAK-220"#;
-        assert!(check_advisory_not_reaccepted(trailing).is_ok());
+        assert!(check_advisory_not_reaccepted(trailing, "RUSTSEC-2026-0258", "the fix").is_ok());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use uuid::Uuid;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 /// Core data structure representing a Firestore document
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -324,9 +324,9 @@ pub fn tagged_key_reference(key_path: String) -> serde_json::Value {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DocumentMetadata {
     /// Document creation timestamp
-    pub created_at: Option<DateTime<Utc>>,
+    pub created_at: Option<Timestamp>,
     /// Document last update timestamp
-    pub updated_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<Timestamp>,
     /// Document path in Firestore hierarchy
     pub path: String,
     /// Document size in bytes
@@ -567,9 +567,9 @@ pub struct AnalysisMetadata {
     /// Total number of collections analyzed
     pub total_collections: u32,
     /// Analysis start time
-    pub analysis_start: DateTime<Utc>,
+    pub analysis_start: Timestamp,
     /// Analysis completion time
-    pub analysis_end: Option<DateTime<Utc>>,
+    pub analysis_end: Option<Timestamp>,
     /// Version of the analyzer used
     pub analyzer_version: String,
 }
@@ -654,7 +654,7 @@ pub enum WarningLevel {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SchemaMetadata {
     /// Schema generation timestamp
-    pub generated_at: DateTime<Utc>,
+    pub generated_at: Timestamp,
     /// Source analysis used for generation
     pub source_analysis_id: Uuid,
     /// Schema version
@@ -831,7 +831,7 @@ impl SchemaAnalysis {
             metadata: AnalysisMetadata {
                 total_documents: 0,
                 total_collections: 0,
-                analysis_start: Utc::now(),
+                analysis_start: Timestamp::now(),
                 analysis_end: None,
                 analyzer_version: "0.1.0".to_string(),
             },
@@ -840,7 +840,7 @@ impl SchemaAnalysis {
     
     /// Mark the analysis as complete
     pub fn complete(&mut self) {
-        self.metadata.analysis_end = Some(Utc::now());
+        self.metadata.analysis_end = Some(Timestamp::now());
     }
     
     /// Add a collection analysis

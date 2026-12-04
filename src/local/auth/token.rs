@@ -71,9 +71,10 @@ pub const RESERVED_CLAIMS: &[&str] = &[
 /// Format epoch millis as RFC 3339 UTC, the shape Identity Toolkit uses for
 /// `lastRefreshAt`.
 pub fn rfc3339_millis(millis: i64) -> String {
-    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(millis)
-        .unwrap_or(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH)
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    let moment = jiff::Timestamp::from_millisecond(millis).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+    jiff::fmt::temporal::DateTimePrinter::new()
+        .precision(Some(3))
+        .timestamp_to_string(&moment)
 }
 
 /// `iss` for ID tokens of `project_id`.

@@ -28,6 +28,7 @@
 
 use std::collections::HashMap;
 
+use jiff::fmt::temporal::DateTimePrinter;
 use prost_types::Timestamp;
 use serde_json::{Map, Number, Value as Json};
 
@@ -339,7 +340,7 @@ pub const ENCODED_TIMESTAMP_LEN: usize = 30;
 /// what `google.protobuf.Timestamp` is specified for and what Firestore
 /// documents, so a value outside it is one no SDK could have obtained from the
 /// real service. Refusing it here fails the **write**, which is the error the
-/// client can act on. The alternative — chrono's `+11476-08-15T…Z`, with a
+/// client can act on. The alternative — the `+11476-08-15T…Z` chrono wrote, with a
 /// signed five-digit year — is not RFC 3339, is not what the REST API would
 /// ever emit, and is not the fixed width the pushdown's text comparison needs;
 /// writing one would succeed and then break every later read of the whole
@@ -358,9 +359,12 @@ fn encode_timestamp(timestamp: &Timestamp) -> Result<String> {
         return Err(out_of_range());
     }
 
-    let moment = chrono::DateTime::from_timestamp(timestamp.seconds, timestamp.nanos as u32)
+    let moment = crate::time::utc_from_unix(timestamp.seconds, timestamp.nanos as u32)
         .ok_or_else(out_of_range)?;
-    let text = moment.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let mut text = DateTimePrinter::new()
+        .precision(Some(9))
+        .datetime_to_string(&moment);
+    text.push('Z');
     debug_assert_eq!(
         text.len(),
         ENCODED_TIMESTAMP_LEN,
@@ -372,8 +376,8 @@ fn encode_timestamp(timestamp: &Timestamp) -> Result<String> {
 /// Read a timestamp back, including the one shape `encode` no longer writes.
 ///
 /// A build before PR #69 encoded an out-of-range timestamp as chrono's signed
-/// expanded year (`+11476-08-15T05:20:00.000000000Z`), which
-/// `parse_from_rfc3339` rejects — and because a collection scan decodes every
+/// expanded year (`+11476-08-15T05:20:00.000000000Z`), which no RFC 3339
+/// parser accepts — and because a collection scan decodes every
 /// row it reads, one such row made the entire collection unreadable. Those
 /// rows are already in databases, so they are read back exactly rather than
 /// left as permanent poison. This is the one place the read set is wider than
@@ -385,33 +389,100 @@ fn decode_timestamp(payload: &Json) -> Result<Timestamp> {
         .as_str()
         .ok_or_else(|| malformed(format!("{} must be an RFC 3339 string", tag::TIMESTAMP)))?;
 
-    let moment = match chrono::DateTime::parse_from_rfc3339(text) {
-        Ok(moment) => moment.with_timezone(&chrono::Utc),
-        Err(error) => decode_expanded_year_timestamp(text).ok_or_else(|| {
-            malformed(format!(
-                "{} {text:?} is not RFC 3339: {error}",
-                tag::TIMESTAMP
-            ))
-        })?,
-    };
-
-    Ok(Timestamp {
-        seconds: moment.timestamp(),
-        nanos: moment.timestamp_subsec_nanos() as i32,
-    })
+    match crate::time::parse_rfc3339_proto(text) {
+        Some(timestamp) => Ok(timestamp),
+        None => decode_expanded_year_timestamp(text).ok_or_else(|| {
+            malformed(format!("{} {text:?} is not RFC 3339", tag::TIMESTAMP))
+        }),
+    }
 }
 
 /// The spelling used before #69 only: a leading `+`/`-` sign on the year, a `Z`
 /// offset, and otherwise the same fields. Anything else is not something this
 /// module ever wrote, so it stays an error.
-fn decode_expanded_year_timestamp(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    if !text.starts_with('+') && !text.starts_with('-') {
+///
+/// Worked out by hand rather than through jiff: these years are past the ±9999
+/// jiff represents, which is the same reason `encode` refuses them.
+fn decode_expanded_year_timestamp(text: &str) -> Option<Timestamp> {
+    let negative = match text.as_bytes().first()? {
+        b'+' => false,
+        b'-' => true,
+        _ => return None,
+    };
+    let (date, time) = text[1..].strip_suffix('Z')?.split_once('T')?;
+    let (clock, fraction) = match time.split_once('.') {
+        Some((clock, fraction)) => (clock, Some(fraction)),
+        None => (time, None),
+    };
+
+    let [year, month, day] = split_fields(date, '-')?;
+    let [hour, minute, second] = split_fields(clock, ':')?;
+    // chrono wrote at least four year digits, and its own range ends at six.
+    if !(4..=6).contains(&year.len())
+        || [month, day, hour, minute, second].iter().any(|field| field.len() != 2)
+    {
         return None;
     }
-    let naive = text.strip_suffix('Z')?;
-    chrono::NaiveDateTime::parse_from_str(naive, "%Y-%m-%dT%H:%M:%S%.f")
-        .ok()
-        .map(|naive| naive.and_utc())
+    let year = parse_digits::<i64>(year)? * if negative { -1 } else { 1 };
+    let month = parse_digits::<i64>(month)?;
+    let day = parse_digits::<i64>(day)?;
+    let hour = parse_digits::<i64>(hour)?;
+    let minute = parse_digits::<i64>(minute)?;
+    let second = parse_digits::<i64>(second)?;
+    if !(1..=12).contains(&month)
+        || !(1..=days_in_month(year, month)).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+
+    let nanos = match fraction {
+        None => 0,
+        Some(digits) if (1..=9).contains(&digits.len()) => {
+            parse_digits::<i32>(digits)? * 10_i32.pow(9 - digits.len() as u32)
+        }
+        Some(_) => return None,
+    };
+    Some(Timestamp {
+        seconds: days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second,
+        nanos,
+    })
+}
+
+fn split_fields(text: &str, separator: char) -> Option<[&str; 3]> {
+    let mut fields = text.split(separator);
+    let split = [fields.next()?, fields.next()?, fields.next()?];
+    fields.next().is_none().then_some(split)
+}
+
+fn parse_digits<T: std::str::FromStr>(text: &str) -> Option<T> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    let leap = year.rem_euclid(4) == 0 && (year.rem_euclid(100) != 0 || year.rem_euclid(400) == 0);
+    match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Days from 1970-01-01 to a proleptic Gregorian date: Howard Hinnant's
+/// `days_from_civil`, which counts in 400-year eras so it holds for any year.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 fn encode_geo_point(point: &LatLng) -> Json {
@@ -630,7 +701,7 @@ mod tests {
                 },
             ),
             (
-                // Inside chrono's range and so encodable as `0000-01-01…`, but
+                // Inside jiff's range and so encodable as `0000-01-01…`, but
                 // outside the proto's: year 0 is not a year 0001-9999.
                 "year 0000",
                 Timestamp {

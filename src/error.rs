@@ -144,7 +144,7 @@ pub struct ErrorContext {
     /// Additional context data
     pub metadata: HashMap<String, String>,
     /// Timestamp when error occurred
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub timestamp: jiff::Timestamp,
     /// Stack trace or call path
     pub call_path: Vec<String>,
 }
@@ -215,7 +215,7 @@ impl FireupError {
         ErrorContext {
             operation: operation.into(),
             metadata: HashMap::new(),
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
             call_path: Vec::new(),
         }
     }

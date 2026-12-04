@@ -82,11 +82,7 @@ fn unimplemented(rpc: &str, plan: &str) -> Status {
 }
 
 fn now_timestamp() -> Timestamp {
-    let now = chrono::Utc::now();
-    Timestamp {
-        seconds: now.timestamp(),
-        nanos: now.timestamp_subsec_nanos() as i32,
-    }
+    crate::time::now_proto()
 }
 
 /// The Datastore data plane for `fireup local`.

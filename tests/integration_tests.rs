@@ -940,7 +940,7 @@ impl MockSchemaAnalyzer {
             constraints: vec![],
             warnings: vec![],
             metadata: SchemaMetadata {
-                generated_at: chrono::Utc::now(),
+                generated_at: jiff::Timestamp::now(),
                 source_analysis_id: uuid::Uuid::new_v4(),
                 version: "0.1.0".to_string(),
                 table_count: 2,
@@ -1141,8 +1141,8 @@ fn create_mock_backup_data() -> Vec<FirestoreDocument> {
             },
             subcollections: vec![],
             metadata: DocumentMetadata {
-                created_at: Some(chrono::Utc::now()),
-                updated_at: Some(chrono::Utc::now()),
+                created_at: Some(jiff::Timestamp::now()),
+                updated_at: Some(jiff::Timestamp::now()),
                 path: "users/user1".to_string(),
                 size_bytes: Some(1024),
             },
@@ -1169,8 +1169,8 @@ fn create_mock_backup_data() -> Vec<FirestoreDocument> {
             },
             subcollections: vec![],
             metadata: DocumentMetadata {
-                created_at: Some(chrono::Utc::now()),
-                updated_at: Some(chrono::Utc::now()),
+                created_at: Some(jiff::Timestamp::now()),
+                updated_at: Some(jiff::Timestamp::now()),
                 path: "posts/post1".to_string(),
                 size_bytes: Some(512),
             },

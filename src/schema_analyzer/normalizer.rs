@@ -9,7 +9,6 @@ use crate::types::{
 };
 use std::collections::{BTreeSet, HashSet};
 use tracing::{info, debug};
-use chrono::Utc;
 use uuid::Uuid;
 
 /// Normalization engine that applies 1NF, 2NF, and 3NF rules
@@ -36,7 +35,7 @@ impl NormalizationEngine {
             constraints: Vec::new(),
             warnings: Vec::new(),
             metadata: SchemaMetadata {
-                generated_at: Utc::now(),
+                generated_at: jiff::Timestamp::now(),
                 source_analysis_id: Uuid::new_v4(),
                 version: "1.0.0".to_string(),
                 table_count: 0,

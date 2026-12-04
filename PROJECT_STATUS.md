@@ -875,7 +875,7 @@ serde_json = "1.0"               # JSON handling
 clap = "4.0"                     # CLI parsing
 tracing = "0.1"                  # Structured logging
 anyhow = "1.0"                   # Error handling
-chrono = "0.4"                   # Date/time handling
+jiff = "0.2"                     # Date/time handling
 ```
 
 ### Development Environment

@@ -595,11 +595,7 @@ pub trait Store: Send + Sync + 'static {
 
 /// Current wall-clock time as a protobuf `Timestamp`.
 pub fn now_timestamp() -> Timestamp {
-    let now = chrono::Utc::now();
-    Timestamp {
-        seconds: now.timestamp(),
-        nanos: now.timestamp_subsec_nanos() as i32,
-    }
+    crate::time::now_proto()
 }
 
 /// Unwrap the single outcome of a one-write batch.
