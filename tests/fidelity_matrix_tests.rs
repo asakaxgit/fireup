@@ -2204,7 +2204,22 @@ fn check_names(file: &str, text: &str) -> Result<Vec<(String, String)>, String> 
                 )
             })?,
         };
-        names.push((id.to_string(), check.to_string()));
+        // A matrix appends its values to every check the job reports -- unless
+        // the name holds an expression, which the caller refuses anyway.
+        let field = |key: &str| {
+            job.as_mapping()
+                .and_then(|map| map.iter().find(|(k, _)| k.as_str() == Some(key)))
+                .map(|(_, value)| value)
+        };
+        let matrixed = field("strategy")
+            .and_then(|strategy| strategy.as_mapping())
+            .is_some_and(|strategy| strategy.iter().any(|(k, _)| k.as_str() == Some("matrix")));
+        let check = if matrixed {
+            format!("{check} (<matrix values>)")
+        } else {
+            check.to_string()
+        };
+        names.push((id.to_string(), check));
     }
     Ok(names)
 }
@@ -2333,6 +2348,27 @@ mod required_check_name_controls {
                 "{gate:?} passed"
             );
         }
+    }
+
+    #[test]
+    fn a_matrix_on_the_gate_job_is_caught() {
+        // The matrix renames the check to `<name> (a)`, `<name> (b)`.
+        let matrix = format!(
+            "    name: {FIDELITY_GATE_CHECK_NAME}\n    strategy:\n      matrix:\n        \
+             store: [a, b]\n"
+        );
+        let verdict = the_gate_owns_its_check_name(&ci_with(&matrix, ""), &[]);
+        assert!(
+            verdict.is_err_and(|why| why.contains("(<matrix values>)`")),
+            "a matrixed gate job passed"
+        );
+        let unmatrixed = format!(
+            "    name: {FIDELITY_GATE_CHECK_NAME}\n    strategy:\n      fail-fast: false\n"
+        );
+        assert_eq!(
+            the_gate_owns_its_check_name(&ci_with(&unmatrixed, ""), &[]),
+            Ok(())
+        );
     }
 
     #[test]
