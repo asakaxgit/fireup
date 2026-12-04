@@ -124,8 +124,13 @@ const snap = await db.doc('demo/hello').get()
 console.log(snap.data())
 ```
 
-A thin Fireup wrapper around the Admin SDK is intentionally out of scope for
-this Quickstart; use the official clients above until one ships.
+**Optional:** if you would rather switch in code than in the shell,
+[`packages/fireup-admin`](packages/fireup-admin/README.md) is a thin helper.
+`initializeFireupApp()` calls `firebase-admin`'s own `initializeApp` and
+rewrites its Firestore client's endpoint to Fireup, with no variable exported.
+Auth still uses `FIREBASE_AUTH_EMULATOR_HOST`, its only switch. After that,
+every call is the Admin SDK's own. You don't need it; the official clients above
+remain the documented path.
 
 **Repo-bundled official-SDK smokes** (build Fireup, start a temporary server,
 drive Google's clients):

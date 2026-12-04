@@ -360,3 +360,52 @@ jobs:
         env:
           FIREUP_SMOKE_POSTGRES_URL: postgresql://fireup:fireup_ci_password@localhost:5432/fireup_fidelity
         run: scripts/fidelity-smoke-gate.sh
+
+  # The optional `fireup-admin` wrapper (packages/fireup-admin). Its own job, not
+  # a step in `fidelity`: that job is a required check guarded line by line, and
+  # a wrapper users opt into should not be able to change what it reports.
+  #
+  # Typecheck and unit tests first — seconds, no server — then the end-to-end
+  # test, which starts `fireup local` and drives firebase-admin through the
+  # wrapper. A wrapper that compiled but aimed the SDK anywhere else would pass
+  # the first step and fail the second.
+  fireup-admin:
+    name: fireup-admin wrapper (firebase-admin)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          cargo --version && rustc --version
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          # firebase-admin 13's `@firebase/database-compat` requires >=24.12.
+          node-version: 24
+          cache: npm
+          cache-dependency-path: packages/fireup-admin/package-lock.json
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-fireup-admin-${{ hashFiles('Cargo.lock') }}
+
+      - name: Install
+        run: npm ci --no-audit --no-fund --prefix packages/fireup-admin
+
+      - name: Typecheck and unit tests
+        run: npm test --prefix packages/fireup-admin
+
+      - name: Build
+        run: cargo build --locked --bin fireup
+
+      - name: End-to-end against fireup local
+        run: scripts/smoke-local-admin-wrapper.sh
