@@ -469,8 +469,8 @@ impl DocumentTransformer {
             
             (PostgreSQLType::Timestamp, Value::String(s)) => {
                 // Try to parse timestamp string
-                if let Some((datetime, offset)) = crate::time::parse_rfc3339(s) {
-                    Ok(Value::String(crate::time::format_rfc3339(datetime, offset)))
+                if let Some(normalized) = crate::time::normalize_rfc3339(s) {
+                    Ok(Value::String(normalized))
                 } else {
                     warnings.push(format!("Invalid timestamp format: {}", s));
                     Ok(value.clone())
