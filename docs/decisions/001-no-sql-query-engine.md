@@ -90,11 +90,14 @@ and the result would still be "not quite SQL." Rejected.
   engine, and show how to query via PostgreSQL.
 - Feature requests for "Fireup SQL" are evaluated against this ADR; re-open the
   decision only with concrete demand that PostgreSQL cannot meet.
-- Periodic re-assessment of that demand is tracked under
-  [#32](https://github.com/asakaxgit/fireup/issues/32).
+- Community intake and quarterly re-assessment live in
+  [reassessment-sql-query-engine.md](reassessment-sql-query-engine.md), with
+  Discussions [#165](https://github.com/asakaxgit/fireup/discussions/165) and
+  [#166](https://github.com/asakaxgit/fireup/discussions/166).
 
 ## User-facing references
 
 - [FAQ — querying](../FAQ.md)
+- [Re-assessment process](reassessment-sql-query-engine.md)
 - [README — PostgreSQL client connection](../../README.md#postgresql-client-connection)
 - [PROJECT_STATUS.md — Requirement 3](../../PROJECT_STATUS.md)

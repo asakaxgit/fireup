@@ -15,3 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the README PostgreSQL section.
 - Clarified the migrator feature list so "SQL query support" means querying
   real PostgreSQL tables, not a Fireup-owned SQL engine.
+- Enabled GitHub Discussions and opened intake threads
+  [#165](https://github.com/asakaxgit/fireup/discussions/165) /
+  [#166](https://github.com/asakaxgit/fireup/discussions/166); added
+  `docs/decisions/reassessment-sql-query-engine.md` and a quarterly reminder
+  workflow.

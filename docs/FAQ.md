@@ -40,10 +40,12 @@ switch.
 
 ### Will Fireup add a custom SQL engine later?
 
-Only if real demand shows PostgreSQL cannot cover the use case. Feedback and
-periodic re-assessment are tracked in
-[#32](https://github.com/asakaxgit/fireup/issues/32). Until then, the answer is
-PostgreSQL.
+Only if real demand shows PostgreSQL cannot cover the use case. Tell us in
+[Discussion #165](https://github.com/asakaxgit/fireup/discussions/165) or vote in
+[Discussion #166](https://github.com/asakaxgit/fireup/discussions/166). The
+re-assessment process and quarterly reminder are in
+[reassessment-sql-query-engine.md](decisions/reassessment-sql-query-engine.md).
+Until then, the answer is PostgreSQL.
 
 ### Why did an older spec mention a SQL Query Engine?
 
