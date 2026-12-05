@@ -38,7 +38,12 @@ which exercised the real on-disk export format.
 
 ### What does not work yet
 - Confirmed round-trip against a **live GCP-captured** export (fixtures are
-  format-correct but not project-captured)
+  format-correct but not project-captured). The seed script, capture steps and
+  count-asserting validator are ready
+  ([`docs/local/LIVE_EXPORT_VALIDATION.md`](docs/local/LIVE_EXPORT_VALIDATION.md)),
+  but the run itself is blocked. A managed export needs a project with billing,
+  and the oracle sandbox is held to $0 cash with no billing account until the
+  board decides otherwise.
 - Large multi-shard performance characterization
 
 ---

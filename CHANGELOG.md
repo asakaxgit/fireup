@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `scripts/live-export-validate.sh` runs `fireup validate`, `analyze` and
+  `import` over a downloaded managed export. It asserts per-kind document
+  counts, and it checks PostgreSQL row counts with `psql` instead of relying on
+  Fireup's own summary. `tests/recorded-oracle/live-export-seed.mjs` seeds the
+  fixed synthetic dataset those counts come from. Capture steps:
+  `docs/local/LIVE_EXPORT_VALIDATION.md`. Not run against a live export yet:
+  managed export needs billing, and the oracle sandbox has none.
+
 ### Documentation
 
 - Recorded **ADR 001: No internal SQL query engine** — Fireup does not implement
