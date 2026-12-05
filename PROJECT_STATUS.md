@@ -996,7 +996,7 @@ answered by *not* building what they asked for.
 - [N/A] Query translation for Firestore data
 - [N/A] SQL clause support (WHERE, ORDER BY, etc.)
 
-**Note:** This requirement was intentionally replaced with direct PostgreSQL integration. Instead of building a custom query engine, Fireup imports data directly into PostgreSQL, allowing users to leverage PostgreSQL's native query capabilities.
+**Note:** This requirement was intentionally replaced with direct PostgreSQL integration. Instead of building a custom query engine, Fireup imports data directly into PostgreSQL, allowing users to leverage PostgreSQL's native query capabilities. Standing decision record: [`docs/decisions/001-no-sql-query-engine.md`](docs/decisions/001-no-sql-query-engine.md); user FAQ: [`docs/FAQ.md`](docs/FAQ.md).
 
 #### ✅ Requirement 4: PostgreSQL Compatibility
 - [x] PostgreSQL Docker backend integration
