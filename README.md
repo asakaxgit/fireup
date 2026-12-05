@@ -212,7 +212,8 @@ emulator Google ships and the raw per-row answers are committed in
   `EntityProto` and `google.datastore.v1.Entity` payloads)
 - Automatic schema analysis and normalization (1NF/2NF/3NF)
 - Direct PostgreSQL import with generated, reviewable DDL
-- Standard SQL query support, with real PostgreSQL types
+- Query imported tables with **PostgreSQL** (standard SQL clients, real Postgres
+  types) — Fireup does not ship its own SQL engine
 - Comprehensive logging and error handling
 - Docker-based development environment
 
@@ -249,6 +250,16 @@ fireup import --backup-file /path/to/export \
 
 From a source checkout, prefix with `cargo run --` (or use
 `./target/release/fireup` after `cargo build --release`).
+
+## No internal SQL query engine (by design)
+
+Fireup does **not** implement a custom SQL parser, planner, or SQL API. An early
+spec asked for one; the shipped design replaces it with direct PostgreSQL
+integration. Application SDKs keep using Firestore/Datastore APIs via
+`fireup local`; reporting and ad-hoc SQL use PostgreSQL on the same database.
+
+Details: [ADR 001](docs/decisions/001-no-sql-query-engine.md) ·
+[FAQ](docs/FAQ.md) · [PROJECT_STATUS.md](PROJECT_STATUS.md) (Requirement 3).
 
 ## PostgreSQL client connection
 
@@ -326,9 +337,12 @@ start.
 
 | Document | What is in it |
 |---|---|
+| [docs/FAQ.md](docs/FAQ.md) | Common questions, including how to query without a Fireup SQL engine |
+| [docs/decisions/001-no-sql-query-engine.md](docs/decisions/001-no-sql-query-engine.md) | ADR: no internal SQL query engine |
 | [docs/local/END_TO_END.md](docs/local/END_TO_END.md) | The end-to-end workflow: export → SQL tables → live API → SQL, and its fidelity gaps |
 | [docs/local/README.md](docs/local/README.md) | `fireup local`: flags, fidelity matrix, auth surface, storage layout, tests |
 | [PROJECT_STATUS.md](PROJECT_STATUS.md) | What is proven, what is not, and the residual risks |
+| [CHANGELOG.md](CHANGELOG.md) | Notable changes, including the SQL-engine design announcement |
 | [DEPLOYMENT.md](DEPLOYMENT.md) | Running the migrator against the local PostgreSQL container: compose defaults, the `.env` renames that break it, where rows land, live and inert configuration |
 | [docs/INTEGRATION_TESTING.md](docs/INTEGRATION_TESTING.md) | The integration test suite |
 | [docs/licenses/FIREBASE_GCP_LOCAL.md](docs/licenses/FIREBASE_GCP_LOCAL.md) | Licence and attribution ledger for everything Google/Firebase-related |
