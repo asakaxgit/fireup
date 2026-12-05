@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- Added `docs/RELEASE_CHECKLIST.md`: the version plan (`0.1.0-rc.N`
+  candidates as GitHub pre-releases, then `0.1.0` on crates.io), the
+  release-cut checklist, and the non-goals. `0.1.0` is gated on a passing live
+  export.
 - Recorded **ADR 001: No internal SQL query engine** — Fireup does not implement
   a custom SQL parser/planner; users query imported and local-plane data with
   PostgreSQL. See `docs/decisions/001-no-sql-query-engine.md`, `docs/FAQ.md`,
