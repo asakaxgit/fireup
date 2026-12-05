@@ -3,7 +3,6 @@ use crate::types::PostgreSQLType;
 use serde_json::Value;
 use std::collections::HashMap;
 use uuid::Uuid;
-use chrono::DateTime;
 
 /// Maps Firestore data types to appropriate PostgreSQL types
 pub struct DataTypeMapper {
@@ -391,10 +390,10 @@ impl DataTypeMapper {
 
     /// Check if a string looks like a timestamp
     fn is_timestamp_string(&self, s: &str) -> bool {
-        // Try parsing common timestamp formats
-        DateTime::parse_from_rfc3339(s).is_ok() ||
-        DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").is_ok() ||
-        DateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.fZ").is_ok()
+        // RFC 3339 only. This also once tried `%Y-%m-%d %H:%M:%S` and a literal-`Z`
+        // pattern through chrono's `DateTime::parse_from_str`, which requires an
+        // offset field neither had, so neither ever matched anything.
+        crate::time::is_rfc3339(s)
     }
 
     /// Check if a string looks like a Firestore reference

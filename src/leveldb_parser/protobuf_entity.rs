@@ -125,7 +125,7 @@ fn datastore_value_to_json(value: &Value) -> Result<JsonValue, FireupError> {
     let context = || ErrorContext {
         operation: "datastore_value_to_json".to_string(),
         metadata: HashMap::new(),
-        timestamp: chrono::Utc::now(),
+        timestamp: jiff::Timestamp::now(),
         call_path: vec!["leveldb_parser::protobuf_entity".to_string()],
     };
 
@@ -142,7 +142,7 @@ fn datastore_value_to_json(value: &Value) -> Result<JsonValue, FireupError> {
             .or_else(|| tagged_non_finite_double(*v))
             .unwrap_or(JsonValue::Null)),
         Some(ValueType::TimestampValue(ts)) => {
-            let datetime = chrono::DateTime::from_timestamp(ts.seconds, ts.nanos as u32)
+            let text = crate::time::rfc3339_from_unix(ts.seconds, ts.nanos as u32)
                 .ok_or_else(|| {
                     FireupError::leveldb_parse(
                         format!(
@@ -152,7 +152,7 @@ fn datastore_value_to_json(value: &Value) -> Result<JsonValue, FireupError> {
                         context(),
                     )
                 })?;
-            Ok(tagged_timestamp(datetime.to_rfc3339()))
+            Ok(tagged_timestamp(text))
         }
         Some(ValueType::StringValue(v)) => Ok(JsonValue::String(v.clone())),
         // Blobs, geo points and key references are tagged rather than flattened

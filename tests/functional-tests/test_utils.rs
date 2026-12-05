@@ -47,8 +47,8 @@ pub fn create_test_document(id: &str, collection: &str) -> FirestoreDocument {
         data,
         subcollections: vec![],
         metadata: DocumentMetadata {
-            created_at: Some(chrono::Utc::now()),
-            updated_at: Some(chrono::Utc::now()),
+            created_at: Some(jiff::Timestamp::now()),
+            updated_at: Some(jiff::Timestamp::now()),
             path: format!("projects/test/databases/(default)/documents/{}/{}", collection, id),
             size_bytes: Some(256),
         },

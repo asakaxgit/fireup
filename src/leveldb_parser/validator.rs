@@ -23,7 +23,7 @@ pub struct FileInfo {
     pub file_path: String,
     pub file_size: u64,
     pub is_readable: bool,
-    pub last_modified: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_modified: Option<jiff::Timestamp>,
 }
 
 /// Information about the backup structure
@@ -133,7 +133,7 @@ impl BackupValidatorImpl {
             metadata: HashMap::from([
                 ("file_path".to_string(), file_path.to_string()),
             ]),
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
             call_path: vec!["leveldb_parser::validator::BackupValidatorImpl".to_string()],
         };
         
@@ -235,7 +235,7 @@ impl BackupValidatorImpl {
             metadata: HashMap::from([
                 ("file_path".to_string(), file_path.to_string()),
             ]),
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
             call_path: vec!["leveldb_parser::validator::BackupValidatorImpl".to_string()],
         };
         
@@ -277,9 +277,9 @@ impl BackupValidatorImpl {
             is_readable &= fs::File::open(input).await.is_ok();
 
             let modified = metadata.modified().ok()
-                .and_then(|time| chrono::DateTime::from_timestamp(
-                    time.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64, 0
-                ));
+                .and_then(|time| jiff::Timestamp::from_second(
+                    time.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64
+                ).ok());
             if modified > last_modified {
                 last_modified = modified;
             }
@@ -538,7 +538,7 @@ impl BackupValidatorImpl {
         report.push_str(&format!("Readable: {}\n", result.file_info.is_readable));
         
         if let Some(modified) = result.file_info.last_modified {
-            report.push_str(&format!("Last Modified: {}\n", modified.format("%Y-%m-%d %H:%M:%S UTC")));
+            report.push_str(&format!("Last Modified: {}\n", modified.strftime("%Y-%m-%d %H:%M:%S UTC")));
         }
         
         // Structure information

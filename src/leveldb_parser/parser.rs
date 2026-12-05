@@ -128,7 +128,7 @@ impl TryFrom<u8> for RecordType {
                 ErrorContext {
                     operation: "parse_record_type".to_string(),
                     metadata: HashMap::new(),
-                    timestamp: chrono::Utc::now(),
+                    timestamp: jiff::Timestamp::now(),
                     call_path: vec!["leveldb_parser::parser".to_string()],
                 }
             )),
@@ -201,7 +201,7 @@ impl LevelDBReader {
             metadata: HashMap::from([
                 ("file_path".to_string(), self.file_path.clone()),
             ]),
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
             call_path: vec!["leveldb_parser::parser::LevelDBReader".to_string()],
         };
         
@@ -248,7 +248,7 @@ impl LevelDBReader {
                 ("file_path".to_string(), self.file_path.clone()),
                 ("position".to_string(), position.to_string()),
             ]),
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
             call_path: vec!["leveldb_parser::parser::LevelDBReader".to_string()],
         };
         
@@ -289,7 +289,7 @@ impl LevelDBReader {
                 ("block_position".to_string(), block_position.to_string()),
                 ("block_size".to_string(), block_data.len().to_string()),
             ]),
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
             call_path: vec!["leveldb_parser::parser::LevelDBReader".to_string()],
         };
         
@@ -329,7 +329,7 @@ impl LevelDBReader {
                 ("block_position".to_string(), block_position.to_string()),
                 ("offset".to_string(), offset.to_string()),
             ]),
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
             call_path: vec!["leveldb_parser::parser::LevelDBReader".to_string()],
         };
         
@@ -388,7 +388,7 @@ impl LevelDBReader {
                 ("record_type".to_string(), format!("{:?}", header.record_type)),
                 ("data_length".to_string(), data.len().to_string()),
             ]),
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
             call_path: vec!["leveldb_parser::parser::LevelDBReader".to_string()],
         };
         
@@ -426,7 +426,7 @@ impl LevelDBReader {
             metadata: HashMap::from([
                 ("file_path".to_string(), self.file_path.clone()),
             ]),
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
             call_path: vec!["leveldb_parser::parser::LevelDBReader".to_string()],
         };
         
@@ -628,7 +628,7 @@ impl FirestoreDocumentParser {
             metadata: HashMap::from([
                 ("file_path".to_string(), reader.file_path.clone()),
             ]),
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
             call_path: vec!["leveldb_parser::parser::FirestoreDocumentParser".to_string()],
         };
 
@@ -719,7 +719,7 @@ impl FirestoreDocumentParser {
             .map_err(|e| FireupError::leveldb_parse(format!("Failed to open file for format detection: {}", e), ErrorContext {
                 operation: "detect_backup_format".to_string(),
                 metadata: HashMap::from([("file_path".to_string(), reader.file_path.clone())]),
-                timestamp: chrono::Utc::now(),
+                timestamp: jiff::Timestamp::now(),
                 call_path: vec!["leveldb_parser::parser::FirestoreDocumentParser".to_string()],
             }))?;
 
@@ -748,7 +748,7 @@ impl FirestoreDocumentParser {
             metadata: HashMap::from([
                 ("blocks_count".to_string(), blocks.len().to_string()),
             ]),
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
             call_path: vec!["leveldb_parser::parser::FirestoreDocumentParser".to_string()],
         };
         
@@ -832,7 +832,7 @@ impl FirestoreDocumentParser {
                 ("record_index".to_string(), record_index.to_string()),
                 ("record_size".to_string(), record_data.len().to_string()),
             ]),
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
             call_path: vec!["leveldb_parser::parser::FirestoreDocumentParser".to_string()],
         };
         
@@ -864,7 +864,7 @@ impl FirestoreDocumentParser {
             metadata: HashMap::from([
                 ("record_index".to_string(), record_index.to_string()),
             ]),
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
             call_path: vec!["leveldb_parser::parser::FirestoreDocumentParser".to_string()],
         };
         
@@ -937,7 +937,7 @@ impl FirestoreDocumentParser {
         let context = ErrorContext {
             operation: "extract_document_identity".to_string(),
             metadata: HashMap::new(),
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
             call_path: vec!["leveldb_parser::parser::FirestoreDocumentParser".to_string()],
         };
         
@@ -1095,13 +1095,11 @@ impl FirestoreDocumentParser {
     fn extract_document_metadata(&self, obj: &serde_json::Map<String, serde_json::Value>) -> Result<crate::types::DocumentMetadata, FireupError> {
         let created_at = obj.get("createTime")
             .and_then(|v| v.as_str())
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.with_timezone(&chrono::Utc));
+            .and_then(crate::time::parse_rfc3339_timestamp);
         
         let updated_at = obj.get("updateTime")
             .and_then(|v| v.as_str())
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.with_timezone(&chrono::Utc));
+            .and_then(crate::time::parse_rfc3339_timestamp);
         
         let path = obj.get("name")
             .or_else(|| obj.get("path"))

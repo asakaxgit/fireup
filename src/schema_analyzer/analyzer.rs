@@ -313,7 +313,7 @@ impl DocumentStructureAnalyzer {
                 // type sets that collapsed the column to JSONB.
                 if uuid::Uuid::parse_str(s).is_ok() {
                     "uuid".to_string()
-                } else if chrono::DateTime::parse_from_rfc3339(s).is_ok() {
+                } else if crate::time::is_rfc3339(s) {
                     "timestamp".to_string()
                 } else {
                     "string".to_string()

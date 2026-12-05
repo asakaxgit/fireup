@@ -324,7 +324,7 @@ impl DDLGenerator {
              -- Tables: {}\n\
              -- Relationships: {}\n\
              -- Schema version: {}\n",
-            schema.metadata.generated_at.format("%Y-%m-%d %H:%M:%S UTC"),
+            schema.metadata.generated_at.strftime("%Y-%m-%d %H:%M:%S UTC"),
             schema.metadata.table_count,
             schema.metadata.relationship_count,
             schema.metadata.version
@@ -418,7 +418,6 @@ pub struct DDLSummary {
 mod tests {
     use super::*;
     use crate::types::*;
-    use chrono::Utc;
     use uuid::Uuid;
     use std::collections::HashMap;
 
@@ -459,7 +458,7 @@ mod tests {
             constraints: Vec::new(),
             warnings: Vec::new(),
             metadata: SchemaMetadata {
-                generated_at: Utc::now(),
+                generated_at: jiff::Timestamp::now(),
                 source_analysis_id: Uuid::new_v4(),
                 version: "1.0.0".to_string(),
                 table_count: 1,
@@ -549,7 +548,7 @@ mod tests {
                 }
             ],
             metadata: SchemaMetadata {
-                generated_at: Utc::now(),
+                generated_at: jiff::Timestamp::now(),
                 source_analysis_id: Uuid::new_v4(),
                 version: "1.0.0".to_string(),
                 table_count: 2,

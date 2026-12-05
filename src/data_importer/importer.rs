@@ -1471,16 +1471,14 @@ pub fn encode_param(value: &Value, column_type: &PostgreSQLType) -> Option<Strin
 /// Render epoch seconds (or milliseconds, for values too large to be seconds) as RFC 3339.
 fn epoch_to_rfc3339(epoch: i64) -> String {
     const MAX_PLAUSIBLE_SECONDS: i64 = 100_000_000_000;
-    let timestamp = if epoch.abs() > MAX_PLAUSIBLE_SECONDS {
-        chrono::DateTime::from_timestamp_millis(epoch)
+    let text = if epoch.abs() > MAX_PLAUSIBLE_SECONDS {
+        let nanos = (epoch.rem_euclid(1_000) * 1_000_000) as u32;
+        crate::time::rfc3339_from_unix(epoch.div_euclid(1_000), nanos)
     } else {
-        chrono::DateTime::from_timestamp(epoch, 0)
+        crate::time::rfc3339_from_unix(epoch, 0)
     };
 
-    match timestamp {
-        Some(timestamp) => timestamp.to_rfc3339(),
-        None => epoch.to_string(),
-    }
+    text.unwrap_or_else(|| epoch.to_string())
 }
 
 /// Build a PostgreSQL array literal (`{"a","b"}`) from JSON array elements.

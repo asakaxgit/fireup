@@ -33,7 +33,7 @@ async fn create_test_leveldb_file(temp_dir: &TempDir, filename: &str, records: V
             ErrorContext {
                 operation: "create_test_file".to_string(),
                 metadata: std::collections::HashMap::new(),
-                timestamp: chrono::Utc::now(),
+                timestamp: jiff::Timestamp::now(),
                 call_path: vec!["test_helper".to_string()],
             }
         ))?;
@@ -63,7 +63,7 @@ async fn create_test_leveldb_file(temp_dir: &TempDir, filename: &str, records: V
             ErrorContext {
                 operation: "write_test_file".to_string(),
                 metadata: std::collections::HashMap::new(),
-                timestamp: chrono::Utc::now(),
+                timestamp: jiff::Timestamp::now(),
                 call_path: vec!["test_helper".to_string()],
             }
         ))?;
@@ -72,7 +72,7 @@ async fn create_test_leveldb_file(temp_dir: &TempDir, filename: &str, records: V
         ErrorContext {
             operation: "flush_test_file".to_string(),
             metadata: std::collections::HashMap::new(),
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
             call_path: vec!["test_helper".to_string()],
         }
     ))?;
@@ -89,7 +89,7 @@ async fn create_corrupted_leveldb_file(temp_dir: &TempDir, filename: &str) -> Re
             ErrorContext {
                 operation: "create_corrupted_test_file".to_string(),
                 metadata: std::collections::HashMap::new(),
-                timestamp: chrono::Utc::now(),
+                timestamp: jiff::Timestamp::now(),
                 call_path: vec!["test_helper".to_string()],
             }
         ))?;
@@ -117,7 +117,7 @@ async fn create_corrupted_leveldb_file(temp_dir: &TempDir, filename: &str) -> Re
             ErrorContext {
                 operation: "write_corrupted_test_file".to_string(),
                 metadata: std::collections::HashMap::new(),
-                timestamp: chrono::Utc::now(),
+                timestamp: jiff::Timestamp::now(),
                 call_path: vec!["test_helper".to_string()],
             }
         ))?;
@@ -126,7 +126,7 @@ async fn create_corrupted_leveldb_file(temp_dir: &TempDir, filename: &str) -> Re
         ErrorContext {
             operation: "flush_corrupted_test_file".to_string(),
             metadata: std::collections::HashMap::new(),
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
             call_path: vec!["test_helper".to_string()],
         }
     ))?;
@@ -143,7 +143,7 @@ async fn create_large_leveldb_file(temp_dir: &TempDir, filename: &str, num_block
             ErrorContext {
                 operation: "create_large_test_file".to_string(),
                 metadata: std::collections::HashMap::new(),
-                timestamp: chrono::Utc::now(),
+                timestamp: jiff::Timestamp::now(),
                 call_path: vec!["test_helper".to_string()],
             }
         ))?;
@@ -174,7 +174,7 @@ async fn create_large_leveldb_file(temp_dir: &TempDir, filename: &str, num_block
                 ErrorContext {
                     operation: "write_large_test_file".to_string(),
                     metadata: std::collections::HashMap::new(),
-                    timestamp: chrono::Utc::now(),
+                    timestamp: jiff::Timestamp::now(),
                     call_path: vec!["test_helper".to_string()],
                 }
             ))?;

@@ -195,11 +195,20 @@ unsound = "all"
 
 # Accepted advisories. Everything else the database reports fails the build.
 #
-# There was one earlier entry here: RUSTSEC-2026-0258 ("h2 unbounded empty DATA
-# frames"), reached through the tonic 0.11 pin as
-# `fireup -> tonic 0.11 -> axum 0.6 -> hyper 0.14 -> h2 0.3.27`. The fix needed
-# h2 >= 0.4.16, so hyper 1.x, so a tonic/prost major bump; PR #81 did that
-# migration (tonic 0.13 / prost 0.13, h2 0.4.20) and removed the entry with it.
+# There have been two earlier entries here, and both left with their fix.
+#
+# RUSTSEC-2026-0258 ("h2 unbounded empty DATA frames"), reached through the
+# tonic 0.11 pin as `fireup -> tonic 0.11 -> axum 0.6 -> hyper 0.14 -> h2
+# 0.3.27`. The fix needed h2 >= 0.4.16, so hyper 1.x, so a tonic/prost major
+# bump; PR #81 did that migration (tonic 0.13 / prost 0.13, h2 0.4.20) and
+# removed the entry with it.
+#
+# RUSTSEC-2026-0543 ("chrono is unmaintained"), accepted in PR #142 so the
+# oracle fixtures could land. chrono was a direct dependency and also came in as
+# `tokio-postgres (with-chrono-0_4) -> postgres-types -> chrono`, and the
+# advisory has no patched version, so no `cargo update` could clear it. The
+# jiff migration (PR #163) replaced chrono throughout, moved tokio-postgres
+# to `with-jiff-0_2`, took chrono out of the graph, and removed the entry.
 #
 # RUSTSEC-2024-0449 (`unsafe-libyaml` unmaintained) is deliberately *not* here
 # either, and that was the choice PR #83 had to make. Accepting it with an
@@ -219,42 +228,7 @@ unsound = "all"
 # enforced is that `unused-ignored-advisory = "deny"` above fails the check as
 # soon as an entry here stops matching a real advisory, which is why this list
 # could not be left stale once the h2 migration landed.
-ignore = [
-  # RUSTSEC-2026-0543 — chrono "chrono is unmaintained" (informational).
-  #
-  # Path: fireup (direct) and
-  # fireup -> tokio-postgres (with-chrono-0_4) -> postgres-types -> chrono 0.4.45.
-  #
-  # Not fixable by `cargo update`. The advisory marks every chrono version
-  # unmaintained (`patched = []`); the recommended replacements are jiff or
-  # time. tokio-postgres already exposes `with-jiff-0_2`, but Fireup's first-
-  # party code uses chrono types end-to-end (importer, LevelDB parser, local
-  # auth token timestamps, seed/store/value_json, error stamps), so swapping
-  # the feature flag alone leaves the direct dependency and the call sites.
-  # That migration is a follow-up PR of its own; the PR that lands jiff must
-  # delete this entry in the same change (enforced by unused-ignored-advisory).
-  #
-  # Accepted because: this is an unmaintained-crate advisory, not a CVE. Fireup
-  # uses chrono for timestamp encode/decode in the local emulator and the
-  # migrator — not for cryptography, TLS, or untrusted-input parsing beyond
-  # RFC3339 timestamps already bounded elsewhere. Leaving the gate red blocks
-  # unrelated work (including production-verified oracle fixtures) until the
-  # full jiff migration lands.
-  #
-  # Reconsider by 2027-02-27 (three months). If the jiff migration has not
-  # landed by then, the acceptance needs re-arguing in a new PR, not a silent
-  # renewal.
-  #
-  # Be clear about what is and is not enforced here. cargo-deny has no expiry
-  # feature for `ignore` entries, and an ignored advisory prints nothing at all,
-  # so the date below is a promise to ourselves, not a gate. What *is* machine
-  # enforced: any advisory other than this one fails the build, and
-  # `unused-ignored-advisory = "deny"` fails the build once this entry is
-  # obsolete. The CI job greps these reason strings into its log so the
-  # exception is at least visible on every run rather than buried in a config
-  # file.
-  { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 via fireup + tokio-postgres/postgres-types; unmaintained not CVE; local/migrator timestamps only. Real fix is jiff migration PR (delete this entry there). Reconsider by 2027-02-27." },
-]
+ignore = []
 
 [licenses]
 # This list is the machine-enforced form of the decision already recorded in

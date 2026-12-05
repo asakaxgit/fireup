@@ -772,8 +772,8 @@ fn geo_point_to_json(point: &PointValue) -> JsonValue {
 fn micros_to_rfc3339(micros: i64, property_name: &str, record_index: usize) -> JsonValue {
     let seconds = micros.div_euclid(1_000_000);
     let nanos = (micros.rem_euclid(1_000_000) * 1_000) as u32;
-    match chrono::DateTime::from_timestamp(seconds, nanos) {
-        Some(datetime) => tagged_timestamp(datetime.to_rfc3339()),
+    match crate::time::rfc3339_from_unix(seconds, nanos) {
+        Some(text) => tagged_timestamp(text),
         None => {
             warn!(
                 "Record {}: property '{}' has an out-of-range GD_WHEN value ({} µs); keeping the raw integer",
