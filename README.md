@@ -339,6 +339,7 @@ start.
 |---|---|
 | [docs/FAQ.md](docs/FAQ.md) | Common questions, including how to query without a Fireup SQL engine |
 | [docs/decisions/001-no-sql-query-engine.md](docs/decisions/001-no-sql-query-engine.md) | ADR: no internal SQL query engine |
+| [docs/decisions/reassessment-sql-query-engine.md](docs/decisions/reassessment-sql-query-engine.md) | Intake + quarterly cadence for re-assessing ADR 001 |
 | [docs/local/END_TO_END.md](docs/local/END_TO_END.md) | The end-to-end workflow: export → SQL tables → live API → SQL, and its fidelity gaps |
 | [docs/local/README.md](docs/local/README.md) | `fireup local`: flags, fidelity matrix, auth surface, storage layout, tests |
 | [PROJECT_STATUS.md](PROJECT_STATUS.md) | What is proven, what is not, and the residual risks |

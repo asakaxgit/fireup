@@ -1,0 +1,69 @@
+name: Query engine re-assessment reminder
+
+# Opens a quarterly issue to re-read Discussions intake against ADR 001.
+# Docs: docs/decisions/reassessment-sql-query-engine.md
+on:
+  schedule:
+    # 09:00 UTC on the 1st of Jan / Apr / Jul / Oct
+    - cron: "0 9 1 1,4,7,10 *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  open-reassessment:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Open quarterly re-assessment issue
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const now = new Date();
+            const stamp = now.toISOString().slice(0, 7);
+            const title = `Quarterly re-assessment: SQL query engine decision (${stamp})`;
+            const body = [
+              "## Purpose",
+              "",
+              "Re-read community intake and decide whether [ADR 001](https://github.com/asakaxgit/fireup/blob/main/docs/decisions/001-no-sql-query-engine.md) still holds.",
+              "Process: [reassessment-sql-query-engine.md](https://github.com/asakaxgit/fireup/blob/main/docs/decisions/reassessment-sql-query-engine.md).",
+              "",
+              "## Intake to review",
+              "",
+              "- Discussion: https://github.com/asakaxgit/fireup/discussions/165",
+              "- Poll: https://github.com/asakaxgit/fireup/discussions/166",
+              "- Any new `enhancement` issues that ask for Fireup-owned SQL",
+              "",
+              "## Checklist",
+              "",
+              "- [ ] Summarize new signals since last quarter (or note none)",
+              "- [ ] For each signal: workload, gap vs PostgreSQL, alternatives tried, severity",
+              "- [ ] Conclude: **keep ADR 001** / **docs-only** / **open design spike**",
+              "",
+              "## Outcome",
+              "",
+              "_Fill in when the review is done._",
+            ].join("\n");
+
+            const existing = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: "open",
+              labels: "documentation",
+              per_page: 50,
+            });
+            const dup = existing.data.find((i) => i.title === title);
+            if (dup) {
+              core.info(`Already open: ${dup.html_url}`);
+              return;
+            }
+
+            const issue = await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title,
+              body,
+              labels: ["documentation"],
+            });
+            core.info(`Opened ${issue.data.html_url}`);
