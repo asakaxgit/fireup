@@ -17,7 +17,8 @@ it has not round-tripped a live GCP-captured export. See
 | First release | `0.1.0` | Git tag `v0.1.0`, GitHub release, crates.io `fireup` | Everything below, **including** a passing live export. |
 
 - `Cargo.toml` stays at `0.1.0` on `main` between releases. A candidate bumps it
-  to `0.1.0-rc.N` in the release pull request only.
+  to `0.1.0-rc.N` in its release pull request, and a follow-up pull request
+  restores `0.1.0` once the tag exists (item 5).
 - crates.io holds a `0.0.0` name reservation. The first real publish is `0.1.0`
   and has the prerequisites in [`PACKAGING.md`](PACKAGING.md): add
   `repository` and `readme` to `Cargo.toml`, and confirm the published tarball
@@ -60,7 +61,8 @@ check:
 ### 3. CHANGELOG cut
 
 - [ ] Rename `## [Unreleased]` in `CHANGELOG.md` to
-      `## [0.1.0-rc.N] - YYYY-MM-DD` and start a new, empty `## [Unreleased]`
+      `## [<version>] - YYYY-MM-DD`, using the version being released
+      (`0.1.0-rc.N` or `0.1.0`), and start a new, empty `## [Unreleased]`
       above it.
 - [ ] Every entry names its pull request (`#123`). Internal tracker ids do not
       belong here; `tests/public_repo_hygiene_tests.rs` rejects them.
@@ -69,8 +71,9 @@ check:
 
 ### 4. Crate and version bump
 
-- [ ] Set `version` in `Cargo.toml` and run `cargo build --locked` so
-      `Cargo.lock` follows.
+- [ ] Set `version` in `Cargo.toml` and run `cargo build` (without
+      `--locked`) so `Cargo.lock` follows. Then run `cargo build --locked` to
+      confirm both files agree, and commit both.
 - [ ] Set the same version in `#[command(version = "…")]` in `src/main.rs`,
       which is a literal and does not follow `Cargo.toml`. Then check that
       `fireup --version` prints it.
@@ -83,6 +86,9 @@ check:
 
 - [ ] Tag the merged release commit `v<version>` and create the GitHub
       release from it. Mark candidates as pre-releases.
+- [ ] Candidates only: after tagging, open a pull request that puts
+      `Cargo.toml`, `Cargo.lock`, `src/main.rs` and `PROJECT_STATUS.md` back
+      to `0.1.0`. The tag keeps pointing at the candidate commit.
 - [ ] The notes are the version's CHANGELOG section, plus:
   - install instructions (`cargo install --git … --tag v<version>` for
     candidates, `cargo install fireup` from `0.1.0`);
