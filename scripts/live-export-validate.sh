@@ -53,6 +53,12 @@ strip_ansi() {
   sed -E $'s/\033\\[[0-9;]*m//g'
 }
 
+# Double embedded quotes the same way the importer and DDL generator do.
+sql_quote_ident() {
+  local raw="$1"
+  printf '"%s"' "${raw//\"/\"\"}"
+}
+
 expected_documents=0
 expected_kinds=0
 for pair in $expect; do
@@ -97,13 +103,24 @@ check "analyze collections" "$(awk '{print $5}' <<<"$parsed")" "$expected_kinds"
 check "analyze parse errors" "$(awk '{print $7}' <<<"$parsed")" 0
 for pair in $expect; do
   kind="${pair%%=*}"
-  check "analyze DDL creates \"$kind\"" \
-    "$(grep -c "CREATE TABLE[^\"]*\"$kind\"" "$work/schema.sql" || true)" 1
+  quoted="$(sql_quote_ident "$kind")"
+  # Fixed-string match on the full quoted identifier, including the '(' that
+  # ends the CREATE TABLE name, so kinds with regex metacharacters stay literal.
+  check "analyze DDL creates $quoted" \
+    "$(grep -cF "CREATE TABLE IF NOT EXISTS ${quoted} (" "$work/schema.sql" || true)" 1
 done
 
 echo
 echo "==> fireup import"
-"$fireup" import -b "$export_tree" -p "$postgres_url" --drop-existing | strip_ansi >"$work/import.log"
+# Keep stderr private: PostgreSQL DETAIL lines can include row values, and the
+# harness output is meant to be safe to paste into a pull request.
+set +e
+"$fireup" import -b "$export_tree" -p "$postgres_url" --drop-existing \
+  >"$work/import.out" 2>"$work/import.err"
+import_rc=$?
+set -e
+strip_ansi <"$work/import.out" >"$work/import.log"
+check "import exit status" "$import_rc" 0
 summary="$(grep -Eo '[0-9]+/[0-9]+ records imported, [0-9]+ failed' "$work/import.log" | tail -n 1 || true)"
 if [[ -z "$summary" ]]; then
   check "import summary line" missing present
@@ -115,8 +132,9 @@ fi
 # Count rows in PostgreSQL itself rather than trusting fireup's own summary.
 for pair in $expect; do
   kind="${pair%%=*}"
-  rows="$(psql "$postgres_url" -XAtq -v ON_ERROR_STOP=1 -c "SELECT COUNT(*) FROM \"$kind\"")"
-  check "postgres rows in \"$kind\"" "$rows" "${pair#*=}"
+  quoted="$(sql_quote_ident "$kind")"
+  rows="$(psql "$postgres_url" -XAtq -v ON_ERROR_STOP=1 -c "SELECT COUNT(*) FROM ${quoted}")"
+  check "postgres rows in $quoted" "$rows" "${pair#*=}"
 done
 
 echo

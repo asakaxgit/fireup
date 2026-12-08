@@ -51,6 +51,10 @@ run in CI, and it also refuses when an emulator host variable is set.
 ```bash
 # Secrets arrive via Paperclip — never paste them into comments or the repo.
 export GOOGLE_APPLICATION_CREDENTIALS="$PAPERCLIP_ORACLE_FIRESTORE_SA_PATH"
+# gcloud does not read GOOGLE_APPLICATION_CREDENTIALS for its own auth; point it
+# at the same Paperclip key so export/cleanup use that identity.
+# https://docs.cloud.google.com/sdk/docs/authenticate
+export CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE="$PAPERCLIP_ORACLE_FIRESTORE_SA_PATH"
 export FIREUP_LIVE_EXPORT_PROJECT=fireup-oracle-firestore   # or the capture project
 bucket=gs://YOUR-CAPTURE-BUCKET
 name="fireup-live-$(date -u +%Y%m%d)"
