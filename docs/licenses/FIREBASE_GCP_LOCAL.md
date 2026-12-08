@@ -774,6 +774,7 @@ Board decision: approve recording fidelity verdicts against a production Firebas
 | [Firestore get data](https://firebase.google.com/docs/firestore/query-data/get-data) | public docs | n/a | Google | Citation for `firestore.get-missing` | n/a | Public doc only |
 | [Datastore entities](https://cloud.google.com/datastore/docs/concepts/entities) | public docs | n/a | Google | Citation for `datastore.insert-then-lookup` | n/a | Public doc only |
 | [Identity Toolkit REST — signInWithPassword](https://firebase.google.com/docs/reference/rest/auth#section-sign-in-email-password) | public docs | n/a | Google | Citations for Auth sign-in cases | n/a | Public REST reference; no proprietary emulator |
+| [Firestore export and import](https://firebase.google.com/docs/firestore/manage-data/export-import) | public docs | n/a | Google | Capture steps and prerequisites (billing, bucket, IAM roles) in `docs/local/LIVE_EXPORT_VALIDATION.md` | n/a | Public doc only. `tests/recorded-oracle/live-export-seed.mjs` reuses the `@google-cloud/firestore` row above; `gcloud` is an operator tool, not a dependency |
 
 Sandbox project ids (`fireup-oracle-firestore`, `fireup-oracle-datastore`) are Spark-plan only; credentials never enter this repository.
 
