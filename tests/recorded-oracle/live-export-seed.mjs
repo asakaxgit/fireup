@@ -5,13 +5,17 @@
 // The dataset is deterministic, so the counts the export must reproduce are
 // known before the export runs: scripts/live-export-validate.sh asserts them.
 //
-//   node live-export-seed.mjs           # write the dataset
-//   node live-export-seed.mjs --delete  # remove it after the export
+//   node live-export-seed.mjs             # write the dataset
+//   node live-export-seed.mjs --delete    # remove it after the export
+//   node live-export-seed.mjs --emulator  # write it to the Firestore emulator
 //
 // Credentials come only from the environment (Paperclip secrets). This never
-// runs in CI, and it refuses emulator hosts: an emulator export is not a live
-// export.
+// runs in CI, and it refuses emulator hosts unless --emulator is passed: an
+// emulator export is not a live export. --emulator is the interim check in
+// docs/local/LIVE_EXPORT_VALIDATION.md, and it works the other way round: it
+// requires an emulator host and a demo- project, so it cannot touch a live one.
 
+import { pathToFileURL } from 'node:url'
 import { Firestore, GeoPoint, Timestamp } from '@google-cloud/firestore'
 
 const USERS = 'fireup_live_users'
@@ -26,6 +30,21 @@ const expectedCounts = {
   [USERS]: USER_COUNT,
   [ORDERS]: ORDER_COUNT,
   [EVENTS]: USER_COUNT * EVENTS_PER_USER,
+}
+
+// The Firebase CLI treats demo- projects as emulator-only: nothing under that
+// prefix can resolve to a real project.
+const EMULATOR_PROJECT = 'demo-fireup-live-export'
+
+const requireEmulatorTarget = () => {
+  if (!process.env.FIRESTORE_EMULATOR_HOST) {
+    throw new Error('--emulator needs FIRESTORE_EMULATOR_HOST (see LIVE_EXPORT_VALIDATION.md).')
+  }
+  const projectId = process.env.FIREUP_LIVE_EXPORT_PROJECT || EMULATOR_PROJECT
+  if (!projectId.startsWith('demo-')) {
+    throw new Error(`--emulator only writes demo- projects, not ${projectId}.`)
+  }
+  return projectId
 }
 
 const requireProductionTarget = () => {
@@ -76,7 +95,7 @@ const eventDoc = (user, j) => ({
 })
 
 // Every write as [ref, data], in batches under the 500-write limit.
-const allWrites = (db) => {
+export const allWrites = (db) => {
   const writes = []
   for (let i = 0; i < USER_COUNT; i++) {
     const user = db.collection(USERS).doc(`u${i}`)
@@ -99,8 +118,12 @@ const commitInBatches = async (db, writes, apply) => {
   }
 }
 
+// The project to seed, or to read back in live-export-diff.mjs.
+export const targetProject = (emulator) =>
+  emulator ? requireEmulatorTarget() : requireProductionTarget()
+
 const main = async () => {
-  const projectId = requireProductionTarget()
+  const projectId = targetProject(process.argv.includes('--emulator'))
   const db = new Firestore({ projectId })
   const writes = allWrites(db)
 
@@ -116,7 +139,9 @@ const main = async () => {
   console.log(JSON.stringify(expectedCounts))
 }
 
-main().catch((error) => {
-  console.error(error.message)
-  process.exit(1)
-})
+if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((error) => {
+    console.error(error.message)
+    process.exit(1)
+  })
+}

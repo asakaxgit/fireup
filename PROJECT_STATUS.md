@@ -35,15 +35,22 @@ which exercised the real on-disk export format.
 - Reading a managed export end to end: masked CRC32C framing, legacy
   `EntityProto` payloads, and every kind and `output-N` shard of the tree
   (#42)
+- An export written by Google's Firestore emulator (`firebase emulators:export`,
+  `cloud-firestore-emulator` v1.22.0): 260 seeded documents passed `validate`,
+  `analyze` and `import`, and all 1180 fields match the source field by field
+  in PostgreSQL. This is the first export in the test record that Google's
+  software wrote rather than ours. It is not a GCP-captured managed export
+  ([`docs/local/LIVE_EXPORT_VALIDATION.md`](docs/local/LIVE_EXPORT_VALIDATION.md#interim-check-an-emulator-written-export))
 
 ### What does not work yet
 - Confirmed round-trip against a **live GCP-captured** export (fixtures are
   format-correct but not project-captured). The seed script, capture steps and
   count-asserting validator are ready
   ([`docs/local/LIVE_EXPORT_VALIDATION.md`](docs/local/LIVE_EXPORT_VALIDATION.md)),
-  but the run itself is blocked. A managed export needs a project with billing,
-  and the oracle sandbox is held to $0 cash with no billing account until the
-  board decides otherwise.
+  and the emulator-written interim check has passed. The managed export itself
+  is still to run. It needs a project with billing, and the board has chosen a
+  separate, short-lived Blaze project for it, since the oracle sandbox stays at
+  $0 cash with no billing account.
 - Large multi-shard performance characterization
 
 ---
