@@ -34,10 +34,20 @@ const READ_BATCH = 100
 
 const readRows = (postgresUrl, kind) => {
   const sql = `SELECT row_to_json(t) FROM "${kind.replaceAll('"', '""')}" t`
-  const out = execFileSync(process.env.PSQL || 'psql', [postgresUrl, '-XAtq', '-v', 'ON_ERROR_STOP=1', '-c', sql], {
-    encoding: 'utf8',
-    maxBuffer: 64 * 1024 * 1024,
-  })
+  let out
+  try {
+    out = execFileSync(process.env.PSQL || 'psql', [postgresUrl, '-XAtq', '-v', 'ON_ERROR_STOP=1', '-c', sql], {
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+  } catch (error) {
+    // The error message carries the arguments, and so the URL and any
+    // password in it; psql's own stderr can name the host and user. Report
+    // the exit status only, so a failed run is still safe to paste.
+    const status = error.status ?? error.code ?? 'unknown'
+    throw new Error(`psql failed reading kind ${kind} (exit ${status}); rerun psql by hand to see why`)
+  }
   return out.split('\n').filter(Boolean).map((line) => JSON.parse(line))
 }
 
@@ -87,10 +97,18 @@ const main = async () => {
     snapshots.push(...(await db.getAll(...refs.slice(start, start + READ_BATCH))))
   }
 
+  // Key rows by table as well as path: a row filed under the wrong kind must
+  // stay an extra row, not overwrite the real one.
+  const rowKey = (kind, path) => `${kind}\u0000${path}`
   const kinds = [...new Set(refs.map((ref) => ref.parent.id))]
-  const rowsByPath = new Map()
+  const rowsByKey = new Map()
+  let duplicateRows = 0
   for (const kind of kinds) {
-    for (const row of readRows(postgresUrl, kind)) rowsByPath.set(row.key_path, row)
+    for (const row of readRows(postgresUrl, kind)) {
+      const key = rowKey(kind, row.key_path)
+      if (rowsByKey.has(key)) duplicateRows++
+      rowsByKey.set(key, row)
+    }
   }
 
   const mismatches = []
@@ -98,8 +116,9 @@ const main = async () => {
   let missingDocuments = 0
   for (const snapshot of snapshots) {
     const kind = snapshot.ref.parent.id
-    const row = rowsByPath.get(snapshot.ref.path)
-    rowsByPath.delete(snapshot.ref.path)
+    const key = rowKey(kind, snapshot.ref.path)
+    const row = rowsByKey.get(key)
+    rowsByKey.delete(key)
     if (!snapshot.exists || !row) {
       missingDocuments++
       mismatches.push(`${kind}: ${snapshot.exists ? 'no row' : 'not in Firestore'} for one document`)
@@ -121,7 +140,7 @@ const main = async () => {
       }
     }
   }
-  const extraRows = rowsByPath.size
+  const extraRows = rowsByKey.size + duplicateRows
 
   console.log(`source: ${process.argv.includes('--emulator') ? 'emulator' : 'live'} project, ${snapshots.length} documents read`)
   console.log(`compared: ${fields} fields across ${snapshots.length - missingDocuments} documents in ${kinds.length} kinds`)

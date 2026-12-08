@@ -122,6 +122,9 @@ same harness from an export that Google's Firestore emulator writes. It needs
 the Firebase CLI, a Java runtime and PostgreSQL, and no credentials or billing:
 
 ```bash
+# emulators:export needs a firebase.json in the working directory; without
+# one, firebase-tools 15.38.1 fails with "Export request failed".
+echo '{"emulators":{"firestore":{"port":8080}}}' > firebase.json
 firebase emulators:start --only firestore --project demo-fireup-live-export &
 export FIRESTORE_EMULATOR_HOST=127.0.0.1:8080
 node tests/recorded-oracle/live-export-seed.mjs --emulator
@@ -149,7 +152,14 @@ kinds, 0 parse or import failures, 40/100/120 rows), and the diff compared 1180
 fields across 260 documents with no mismatch. To check that the diff can fail,
 the run then corrupted rows in PostgreSQL: a double moved by 0.001, a byte
 changed, latitude and longitude swapped, a timestamp moved by 1 µs, an integer
-incremented, and an extra row added. The diff reported all six.
+incremented, and an extra row added. The diff reported all six. A rerun the
+same day (#172 review) also added a users row whose key is an order's path; the
+diff reported it as an extra row. The diff keys rows by table as well as path,
+so a row filed under the wrong kind can't hide behind the real one.
+
+If `psql` fails, the diff prints the kind and exit status only. The error that
+Node raises would include the connection URL and its password, so the diff
+doesn't print it.
 
 ## Recording a result
 
