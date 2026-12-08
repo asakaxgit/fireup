@@ -6,7 +6,9 @@ Fireup can claim production readiness, a managed export taken from a real
 Firestore database has to pass `fireup validate`, `analyze` and `import` with
 every document accounted for. This page is the runbook for that check.
 
-**Status: not run yet.** Read the prerequisite below first.
+**Status: the live managed export has not run yet.** Read the prerequisite
+below first. The [interim check](#interim-check-an-emulator-written-export)
+has passed. It needs no billing, but it does not settle the production claim.
 
 ## Prerequisite: billing on the capture project
 
@@ -68,11 +70,10 @@ gcloud firestore export "$bucket/$name" \
   --collection-ids=fireup_live_users,fireup_live_orders,fireup_live_events
 
 gcloud storage cp -r "$bucket/$name" "$PAPERCLIP_TASK_SCRATCH_DIR/"
-
-# Clean up the project and the bucket once the export is downloaded.
-node tests/recorded-oracle/live-export-seed.mjs --delete
 gcloud storage rm -r "$bucket/$name"
 ```
+
+Leave the seeded documents in place until the diff below has read them back.
 
 Keep the export in scratch space outside the repository. It holds document
 payloads, and those never get committed, even synthetic ones.
@@ -99,6 +100,66 @@ The import drops and recreates those tables, so point it only at a scratch
 database. The output is counts and verdicts only, which makes it safe to paste
 into the pull request that records the run. For a different dataset, set
 `FIREUP_LIVE_EXPECT` to `kind=count` pairs.
+
+Then compare every field against the source. The diff reads the seeded
+documents back from Firestore in batches (`getAll`, a few requests in all),
+reads the rows with `psql`, and fails on any value that differs, any field with
+no column, and any row with no document:
+
+```bash
+node tests/recorded-oracle/live-export-diff.mjs postgresql://…/scratch
+
+# Then clean up the project.
+node tests/recorded-oracle/live-export-seed.mjs --delete
+```
+
+Like the validator, it prints counts and field names, never values.
+
+## Interim check: an emulator-written export
+
+Until a billing-enabled project exists, the same dataset can go through the
+same harness from an export that Google's Firestore emulator writes. It needs
+the Firebase CLI, a Java runtime and PostgreSQL, and no credentials or billing:
+
+```bash
+# emulators:export needs a firebase.json in the working directory; without
+# one, firebase-tools 15.38.1 fails with "Export request failed".
+echo '{"emulators":{"firestore":{"port":8080}}}' > firebase.json
+firebase emulators:start --only firestore --project demo-fireup-live-export &
+export FIRESTORE_EMULATOR_HOST=127.0.0.1:8080
+node tests/recorded-oracle/live-export-seed.mjs --emulator
+firebase emulators:export "$PAPERCLIP_TASK_SCRATCH_DIR/emu-export" \
+  --project demo-fireup-live-export
+
+FIREUP_LIVE_EXPORT_POSTGRES_URL=postgresql://…/scratch \
+  scripts/live-export-validate.sh "$PAPERCLIP_TASK_SCRATCH_DIR/emu-export/firestore_export"
+node tests/recorded-oracle/live-export-diff.mjs postgresql://…/scratch --emulator
+```
+
+`--emulator` reverses the seed script's guard. It requires an emulator host and
+a `demo-` project, so it cannot write to a real project. The export folder to
+pass is `firestore_export/`, the one that holds `.overall_export_metadata`.
+
+What this proves: fireup reads an export directory that Google's software wrote,
+not one we generated, and every value the source holds arrives in PostgreSQL
+with its type intact. What it does not prove: that a managed export from a GCP
+project has the same layout. The production claim waits for that run, which is
+then mostly a rerun of the commands above.
+
+Last run, 2026-12-08: `firebase-tools` 15.38.1, `cloud-firestore-emulator`
+v1.22.0 and PostgreSQL 18.6. All 15 validator checks passed (260 documents, 3
+kinds, 0 parse or import failures, 40/100/120 rows), and the diff compared 1180
+fields across 260 documents with no mismatch. To check that the diff can fail,
+the run then corrupted rows in PostgreSQL: a double moved by 0.001, a byte
+changed, latitude and longitude swapped, a timestamp moved by 1 µs, an integer
+incremented, and an extra row added. The diff reported all six. A rerun the
+same day (#172 review) also added a users row whose key is an order's path; the
+diff reported it as an extra row. The diff keys rows by table as well as path,
+so a row filed under the wrong kind can't hide behind the real one.
+
+If `psql` fails, the diff prints the kind and exit status only. The error that
+Node raises would include the connection URL and its password, so the diff
+doesn't print it.
 
 ## Recording a result
 
