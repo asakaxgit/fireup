@@ -24,7 +24,7 @@ use std::fs;
 #[derive(Parser)]
 #[command(name = "fireup")]
 #[command(about = "Migration tool for Firestore to PostgreSQL with dual compatibility")]
-#[command(version = "0.1.0")]
+#[command(version)]
 #[command(long_about = "Fireup is a comprehensive migration tool that enables seamless migration of Firestore backup data to PostgreSQL. It parses LevelDB format backup files, analyzes and normalizes schemas, and imports data directly into PostgreSQL with full compatibility.")]
 #[command(after_help = "EXAMPLES:
     # Import a Firestore backup to PostgreSQL

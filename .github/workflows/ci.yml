@@ -154,6 +154,7 @@ jobs:
           cargo test --locked --test export_fidelity_tests
           cargo test --locked --test library_api_tests
           cargo test --locked --test cli_exit_code_tests
+          cargo test --locked --test cli_version_tests
 
   deny:
     name: supply chain (cargo deny)
