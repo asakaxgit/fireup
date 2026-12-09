@@ -105,11 +105,11 @@ cargo deny --locked check -D advisory-not-detected advisories licenses bans sour
 
 ### The allow list
 
-Eight SPDX identifiers, which is exactly the set appearing in the current
+Nine SPDX identifiers, which is exactly the set appearing in the current
 `Cargo.lock` — nothing speculative:
 
 `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `BSD-3-Clause`, `BSL-1.0`,
-`MIT`, `Unicode-3.0`, `Unlicense`, `Zlib`.
+`ISC`, `MIT`, `Unicode-3.0`, `Unlicense`, `Zlib`.
 
 Two entries worth knowing about:
 
@@ -123,8 +123,10 @@ Two entries worth knowing about:
   by hand, now checked by a tool. Keeping LGPL out of the list means a future
   crate that is *only* LGPL fails.
 
-`ISC` is mentioned in the PR #56 prose above but carried by no crate in the
-current lock file, so it is not in the list either.
+**`ISC` is required since PR #173.** `fireup shadow` dials production
+Firestore over TLS, which brings in tonic's rustls stack. `ring` is
+`Apache-2.0 AND ISC`, a conjunction, and `rustls-webpki` and `untrusted` are
+ISC only. ISC is a permissive licence with MIT-style terms.
 
 **`BSD-2-Clause`: decided in #116, after PR #83 deferred it.** PR #83 found
 `cargo deny` reporting `warning[license-not-encountered]` for `BSD-2-Clause` —

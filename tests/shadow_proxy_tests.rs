@@ -567,3 +567,104 @@ async fn divergences_are_written_to_the_report_file() {
     primary.shutdown().await.expect("primary shuts down");
     shadow_server.shutdown().await.expect("shadow shuts down");
 }
+
+/// A Firestore backend that records the `authorization` of every call it gets.
+async fn recording_firestore() -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    use fireup::protos::google::firestore::v1::firestore_server::FirestoreServer;
+
+    let config = local::LocalConfig::in_memory("127.0.0.1:0".parse().expect("bind address"));
+    let store = local::build_store(&config).await.expect("in-memory store");
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = seen.clone();
+    let service = FirestoreServer::with_interceptor(
+        local::firestore::FirestoreApi::new(store),
+        move |request: tonic::Request<()>| {
+            let authorization = request
+                .metadata()
+                .get("authorization")
+                .map(|value| value.to_str().expect("ascii").to_string())
+                .unwrap_or_default();
+            record.lock().expect("lock").push(authorization);
+            Ok(request)
+        },
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("address");
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(service)
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+    (addr, seen)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_token_command_reaches_the_primary_and_never_the_shadow() {
+    let (primary, primary_saw) = recording_firestore().await;
+    let (shadow_addr, shadow_saw) = recording_firestore().await;
+
+    let mut config = ShadowConfig::new(
+        "127.0.0.1:0".parse().expect("bind address"),
+        primary.to_string(),
+        shadow_addr.to_string(),
+    );
+    config.primary_token_command = Some("echo real-token".to_string());
+    let proxy = shadow::spawn(config).await.expect("proxy binds");
+
+    let mut client = firestore_at(proxy.addr).await;
+    let mut create_request = tonic::Request::new(create("users", "alice", "Alice"));
+    create_request
+        .metadata_mut()
+        .insert("authorization", "Bearer owner".parse().expect("header"));
+    client
+        .create_document(create_request)
+        .await
+        .expect("create through the proxy");
+    assert_eq!(
+        query_names(&mut client, "users").await,
+        [format!("{ROOT}/users/alice")],
+        "a query without client credentials is still authorized on the primary"
+    );
+
+    assert_eq!(
+        *primary_saw.lock().expect("lock"),
+        ["Bearer real-token", "Bearer real-token"]
+    );
+    assert_eq!(*shadow_saw.lock().expect("lock"), ["Bearer owner", ""]);
+    assert_eq!(proxy.report.summary().diverged, 0);
+
+    proxy.shutdown().await.expect("proxy shuts down");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failing_token_command_fails_the_call_before_either_side_sees_it() {
+    let (primary, primary_saw) = recording_firestore().await;
+    let (shadow_addr, shadow_saw) = recording_firestore().await;
+
+    let mut config = ShadowConfig::new(
+        "127.0.0.1:0".parse().expect("bind address"),
+        primary.to_string(),
+        shadow_addr.to_string(),
+    );
+    config.primary_token_command = Some("exit 1".to_string());
+    let proxy = shadow::spawn(config).await.expect("proxy binds");
+
+    let status = firestore_at(proxy.addr)
+        .await
+        .create_document(create("users", "alice", "Alice"))
+        .await
+        .expect_err("no token, no call");
+    assert_eq!(status.code(), Code::Unavailable);
+    assert!(primary_saw.lock().expect("lock").is_empty());
+    assert!(shadow_saw.lock().expect("lock").is_empty());
+
+    proxy.shutdown().await.expect("proxy shuts down");
+}

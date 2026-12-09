@@ -21,8 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file. Transaction ids, page tokens and Datastore cursors are paired between
   the two sides, so transactions and paging work on both. Answers are compared
   without times, versions, server timestamps or allocated ids. `Listen` and
-  `Write` are passed through unshadowed, and HTTP/1.1 is relayed to the
-  primary. See `docs/local/SHADOW.md`.
+  `Write` are passed through unshadowed, and HTTP/1.1 is relayed to a
+  plaintext primary. The primary can be production Firestore:
+  `--primary https://firestore.googleapis.com` dials TLS, and
+  `--primary-token-command` gives the primary a real access token that the
+  shadow never sees. See `docs/local/SHADOW.md`.
 - `tests/recorded-oracle/live-export-diff.mjs` reads the seeded dataset back
   from Firestore with batched reads and compares each field against its
   PostgreSQL column. `live-export-seed.mjs --emulator` seeds the Firestore

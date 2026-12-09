@@ -254,9 +254,16 @@ LOCAL DEVELOPMENT ONLY: the auth surface mints unsigned ID tokens and checks no 
 
 Transaction ids, page tokens, and Datastore query cursors are paired between the two sides, so a transaction or a paged listing works on both. Answers are compared without the values each side stamps for itself: commit and read times, versions, server timestamps, allocated ids, and the bytes of opaque tokens. Errors are compared by status code.
 
-Not shadowed: the bidirectional Listen and Write streams go to the primary only, and HTTP/1.1 connections (the Auth REST surface, health checks) are relayed to the primary unchanged. Both backends are dialled in plaintext, as emulators and `fireup local` expect.
+Production Firestore as the primary:
 
-LOCAL DEVELOPMENT ONLY: the proxy checks no credential of its own, so anything that can reach the port can read and write both backends. All request metadata, including `authorization`, is sent to both backends in plaintext. The default bind is loopback; keep it that way, and point --shadow only at a host you would trust with the primary's traffic.")]
+    fireup shadow --primary https://firestore.googleapis.com --shadow 127.0.0.1:4589 \
+      --primary-token-command 'gcloud auth print-access-token' --primary-quota-project my-project
+
+An https:// backend is dialled over TLS against the system's root certificates; host:port is dialled in plaintext, as emulators and `fireup local` expect. With --primary-token-command the primary's authorization is the token that command prints, and the shadow gets the client's metadata unchanged, so the token never reaches the shadow.
+
+Not shadowed: the bidirectional Listen and Write streams go to the primary only, and HTTP/1.1 connections (the Auth REST surface, health checks) are relayed to a plaintext primary unchanged and closed for a TLS one.
+
+LOCAL DEVELOPMENT ONLY: the proxy checks no credential of its own, so anything that can reach the port can read and write both backends, with the token command's credentials on the primary. Client request metadata, including `authorization`, is sent to the shadow, and to the primary unless a token command replaces it. The default bind is loopback; keep it that way, and point --shadow only at a host you would trust with the primary's traffic.")]
     Shadow {
         /// Address to bind (default: loopback only)
         #[arg(long, default_value = "127.0.0.1")]
@@ -266,13 +273,24 @@ LOCAL DEVELOPMENT ONLY: the proxy checks no credential of its own, so anything t
         #[arg(short, long, default_value_t = shadow::DEFAULT_PORT)]
         port: u16,
 
-        /// host:port of the backend whose answers the client receives
-        #[arg(long, value_name = "HOST:PORT")]
+        /// Backend whose answers the client receives: host:port, or
+        /// https://host[:port] (e.g. https://firestore.googleapis.com)
+        #[arg(long, value_name = "ADDRESS")]
         primary: String,
 
-        /// host:port of the backend under test, normally `fireup local`
-        #[arg(long, value_name = "HOST:PORT")]
+        /// Backend under test, normally `fireup local`, in the same form
+        #[arg(long, value_name = "ADDRESS")]
         shadow: String,
+
+        /// Shell command that prints an OAuth access token for the primary,
+        /// e.g. 'gcloud auth print-access-token'. Re-run every few minutes
+        #[arg(long, value_name = "COMMAND")]
+        primary_token_command: Option<String>,
+
+        /// Project to bill the primary's quota to (`x-goog-user-project`),
+        /// needed when the token is a user's rather than a service account's
+        #[arg(long, value_name = "PROJECT")]
+        primary_quota_project: Option<String>,
 
         /// Append every divergence to this file, one JSON object per line
         #[arg(long, value_name = "FILE")]
@@ -482,6 +500,8 @@ async fn main() -> Result<()> {
             port,
             primary,
             shadow: shadow_backend,
+            primary_token_command,
+            primary_quota_project,
             report,
             shadow_timeout_ms,
         } => {
@@ -490,6 +510,8 @@ async fn main() -> Result<()> {
                 .map_err(|e| anyhow::anyhow!("invalid bind address {host}:{port}: {e}"))?;
 
             let mut config = shadow::ShadowConfig::new(addr, primary, shadow_backend);
+            config.primary_token_command = primary_token_command;
+            config.primary_quota_project = primary_quota_project;
             config.report_path = report;
             config.shadow_timeout = std::time::Duration::from_millis(shadow_timeout_ms);
 

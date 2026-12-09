@@ -31,8 +31,11 @@
 //! What is not shadowed: the bidirectional `Listen` and `Write` streams are
 //! passed straight through to the primary and counted as unshadowed, and
 //! HTTP/1.1 connections (the Auth REST surface, health checks) are relayed to
-//! the primary byte for byte. Both upstreams are dialled in plaintext, which is
-//! what emulators and `fireup local` speak.
+//! a plaintext primary byte for byte.
+//!
+//! The primary can be production Firestore. See [`upstream`] for how it is
+//! dialled over TLS and how the proxy gives it real credentials while the
+//! shadow keeps the client's.
 
 /// Mirror one unary RPC on a proxy that has `primary()`, `shadow()` and
 /// `mirror`.
@@ -49,11 +52,12 @@ macro_rules! mirror_unary {
         let mut shadowed = message.clone();
         $rewrite(&*proxy.mirror, &mut shadowed);
 
+        let to_primary = proxy.mirror.to_primary(&metadata, message.clone()).await?;
         let (mut primary, mut shadow) = (proxy.primary(), proxy.shadow());
         let (primary, shadow) = proxy
             .mirror
             .both(
-                primary.$rpc($crate::shadow::outgoing(&metadata, message.clone())),
+                primary.$rpc(to_primary),
                 shadow.$rpc($crate::shadow::outgoing(&metadata, shadowed)),
             )
             .await;
@@ -81,13 +85,12 @@ macro_rules! mirror_streaming {
         let mut shadowed = message.clone();
         $rewrite(&*proxy.mirror, &mut shadowed);
 
+        let to_primary = proxy.mirror.to_primary(&metadata, message.clone()).await?;
         let (mut primary, mut shadow) = (proxy.primary(), proxy.shadow());
         let (primary, shadow) = proxy
             .mirror
             .both(
-                $crate::shadow::collect(
-                    primary.$rpc($crate::shadow::outgoing(&metadata, message.clone())),
-                ),
+                $crate::shadow::collect(primary.$rpc(to_primary)),
                 $crate::shadow::collect(shadow.$rpc($crate::shadow::outgoing(&metadata, shadowed))),
             )
             .await;
@@ -114,6 +117,7 @@ pub mod datastore;
 pub mod firestore;
 pub mod report;
 pub mod tokens;
+pub mod upstream;
 
 use std::fmt::Debug;
 use std::future::Future;
@@ -135,6 +139,7 @@ pub use datastore::DatastoreShadow;
 pub use firestore::FirestoreShadow;
 pub use report::{Divergence, Report, Summary};
 pub use tokens::Correspondence;
+pub use upstream::Upstream;
 
 use crate::protos::google::datastore::v1::datastore_server::DatastoreServer;
 use crate::protos::google::firestore::v1::firestore_server::FirestoreServer;
@@ -159,10 +164,16 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 pub struct ShadowConfig {
     /// Address the proxy binds. Port 0 asks the OS for a free one.
     pub addr: SocketAddr,
-    /// `host:port` of the backend whose answers the client receives.
+    /// The backend whose answers the client receives: `host:port`, or
+    /// `https://host[:port]` for production Firestore.
     pub primary: String,
-    /// `host:port` of the backend under test.
+    /// The backend under test, in the same form.
     pub shadow: String,
+    /// Shell command that prints an OAuth access token. When set, the
+    /// primary's `authorization` is `Bearer <token>` instead of the client's.
+    pub primary_token_command: Option<String>,
+    /// Sent to the primary as `x-goog-user-project`.
+    pub primary_quota_project: Option<String>,
     /// Append each divergence to this JSON Lines file as it happens.
     pub report_path: Option<PathBuf>,
     /// How long the shadow may take to answer one call before it counts as
@@ -176,6 +187,8 @@ impl ShadowConfig {
             addr,
             primary: primary.into(),
             shadow: shadow.into(),
+            primary_token_command: None,
+            primary_quota_project: None,
             report_path: None,
             shadow_timeout: DEFAULT_SHADOW_TIMEOUT,
         }
@@ -187,6 +200,7 @@ impl ShadowConfig {
 pub(crate) struct Mirror {
     primary: Channel,
     shadow: Channel,
+    primary_credentials: upstream::PrimaryCredentials,
     shadow_timeout: Duration,
     report: Arc<Report>,
     /// Transaction ids, shared by both APIs because they address one store.
@@ -198,6 +212,18 @@ pub(crate) struct Mirror {
 }
 
 impl Mirror {
+    /// The primary's copy of a call: the client's metadata with this proxy's
+    /// credentials for the primary set on it.
+    async fn to_primary<T>(
+        &self,
+        metadata: &MetadataMap,
+        message: T,
+    ) -> Result<Request<T>, Status> {
+        let mut metadata = forwarded(metadata);
+        self.primary_credentials.apply(&mut metadata).await?;
+        Ok(Request::from_parts(metadata, Extensions::new(), message))
+    }
+
     /// Run the primary and the shadow call side by side.
     ///
     /// The shadow is held to the configured timeout; the primary is not,
@@ -378,15 +404,6 @@ impl RunningShadow {
     }
 }
 
-fn channel(host_port: &str) -> Result<Channel> {
-    // Lazy, so the proxy starts even while an upstream is still coming up: a
-    // primary that is down fails the client's call, a shadow that is down is a
-    // divergence, and neither is a reason to refuse to listen.
-    Ok(Channel::from_shared(format!("http://{host_port}"))
-        .with_context(|| format!("{host_port:?} is not a host:port address"))?
-        .connect_lazy())
-}
-
 /// Nothing to rewrite in the shadow's copy of this request.
 fn as_is<T>(_: &Mirror, _: &mut T) {}
 
@@ -425,9 +442,15 @@ pub async fn spawn(config: ShadowConfig) -> Result<RunningShadow> {
         None => Report::in_memory(),
     });
 
+    let primary = Upstream::parse(&config.primary).context("invalid --primary")?;
+    let shadow = Upstream::parse(&config.shadow).context("invalid --shadow")?;
     let mirror = Arc::new(Mirror {
-        primary: channel(&config.primary).context("invalid --primary")?,
-        shadow: channel(&config.shadow).context("invalid --shadow")?,
+        primary: primary.channel().context("invalid --primary")?,
+        shadow: shadow.channel().context("invalid --shadow")?,
+        primary_credentials: upstream::PrimaryCredentials::new(
+            config.primary_token_command.clone(),
+            config.primary_quota_project.clone(),
+        )?,
         shadow_timeout: config.shadow_timeout,
         report: report.clone(),
         transactions: Correspondence::default(),
@@ -464,7 +487,7 @@ pub async fn spawn(config: ShadowConfig) -> Result<RunningShadow> {
     };
 
     let acceptor = {
-        let primary = Arc::new(config.primary.clone());
+        let relay_to: Option<Arc<str>> = primary.relay_target().map(Arc::from);
         let mut shutdown_rx = shutdown_rx;
         tokio::spawn(async move {
             loop {
@@ -475,9 +498,9 @@ pub async fn spawn(config: ShadowConfig) -> Result<RunningShadow> {
                 match accepted {
                     Ok((stream, peer)) => {
                         let grpc_tx = grpc_tx.clone();
-                        let primary = primary.clone();
+                        let relay_to = relay_to.clone();
                         tokio::spawn(async move {
-                            dispatch_connection(stream, peer, grpc_tx, &primary).await;
+                            dispatch_connection(stream, peer, grpc_tx, relay_to.as_deref()).await;
                         });
                     }
                     Err(error) => warn!(%error, "failed to accept a connection"),
@@ -497,12 +520,13 @@ pub async fn spawn(config: ShadowConfig) -> Result<RunningShadow> {
 }
 
 /// Send gRPC connections to the mirroring server and relay anything else to
-/// the primary untouched.
+/// a plaintext primary untouched. With a TLS primary there is nowhere to relay
+/// to, so anything else is closed.
 async fn dispatch_connection(
     stream: TcpStream,
     peer: SocketAddr,
     grpc_tx: tokio::sync::mpsc::Sender<Result<TcpStream, std::io::Error>>,
-    primary: &str,
+    relay_to: Option<&str>,
 ) {
     match crate::local::peek_is_http2(&stream).await {
         Some(true) => {
@@ -510,12 +534,17 @@ async fn dispatch_connection(
                 debug!(%peer, "shadow gRPC server is gone; dropping connection");
             }
         }
-        Some(false) => {
-            debug!(%peer, "relaying an HTTP/1.1 connection to the primary unshadowed");
-            if let Err(error) = relay(stream, primary).await {
-                debug!(%peer, %error, "HTTP/1.1 relay to the primary ended");
+        Some(false) => match relay_to {
+            Some(primary) => {
+                debug!(%peer, "relaying an HTTP/1.1 connection to the primary unshadowed");
+                if let Err(error) = relay(stream, primary).await {
+                    debug!(%peer, %error, "HTTP/1.1 relay to the primary ended");
+                }
             }
-        }
+            None => {
+                warn!(%peer, "closing an HTTP/1.1 connection: a TLS primary cannot be relayed to")
+            }
+        },
         None => debug!(%peer, "connection closed before sending anything"),
     }
 }
@@ -529,6 +558,7 @@ async fn relay(mut client: TcpStream, primary: &str) -> std::io::Result<()> {
 /// Run the proxy until the process is interrupted (Ctrl-C), then log a summary.
 pub async fn serve(config: ShadowConfig) -> Result<()> {
     let report_path = config.report_path.clone();
+    let primary_is_tls = Upstream::parse(&config.primary).is_ok_and(|primary| primary.is_tls());
     let proxy = spawn(config.clone()).await?;
 
     info!("fireup shadow listening on {}", proxy.addr);
@@ -540,6 +570,13 @@ pub async fn serve(config: ShadowConfig) -> Result<()> {
         "point an SDK at the proxy with: export FIRESTORE_EMULATOR_HOST={addr} DATASTORE_EMULATOR_HOST={addr}",
         addr = proxy.addr
     );
+    if primary_is_tls && config.primary_token_command.is_none() {
+        warn!(
+            "the primary is dialled over TLS but no --primary-token-command is set: it gets \
+             the client's authorization, which an SDK in emulator mode does not fill with a \
+             real credential"
+        );
+    }
     if let Some(path) = &report_path {
         info!("divergences are appended to {}", path.display());
     }

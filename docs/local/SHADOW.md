@@ -41,8 +41,10 @@ through the proxy.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--primary HOST:PORT` | required | Backend whose answers the client receives |
-| `--shadow HOST:PORT` | required | Backend under test |
+| `--primary ADDRESS` | required | Backend whose answers the client receives: `host:port` (plaintext) or `https://host[:port]` (TLS) |
+| `--shadow ADDRESS` | required | Backend under test, in the same form |
+| `--primary-token-command CMD` | none | Shell command that prints an OAuth access token. The primary's `authorization` becomes `Bearer <token>` |
+| `--primary-quota-project ID` | none | Sent to the primary as `x-goog-user-project` |
 | `--host`, `--port` | `127.0.0.1`, `4590` | Where the proxy listens. Keep it on loopback: the proxy checks no credential, so anything that can reach the port can read and write both backends |
 | `--report FILE` | none | Append every divergence to this file as JSON Lines |
 | `--shadow-timeout-ms` | `30000` | How long the shadow may take on one call before the call counts as diverging |
@@ -61,6 +63,55 @@ proxy logs how many calls matched, diverged, and passed through unshadowed.
 The report lines and the `warn` log lines hold request and document contents.
 On unix a new report file is created readable by its owner only; an existing
 file keeps its permissions.
+
+## Production Firestore as the primary
+
+The primary can be the real Firestore service, so Fireup is compared against
+Google's answers rather than an emulator's:
+
+```bash
+fireup local --port 4589 &
+
+fireup shadow --primary https://firestore.googleapis.com --shadow 127.0.0.1:4589 \
+  --primary-token-command 'gcloud auth print-access-token' \
+  --primary-quota-project my-project \
+  --report shadow.jsonl
+
+export FIRESTORE_EMULATOR_HOST=127.0.0.1:4590
+export GOOGLE_CLOUD_PROJECT=my-project   # the SDK's project id must be the real one
+```
+
+- **TLS.** An `https://` address is dialled over TLS, checked against the
+  system's root certificates. A bare `host:port` stays plaintext.
+- **Credentials.** An SDK pointed at the proxy is in emulator mode, so the
+  `authorization` it sends (`Bearer owner` from the server SDKs) is not a real
+  credential, and production rejects it. `--primary-token-command` replaces it
+  on the primary's copy of each call with the token the command prints. The
+  command runs through `sh -c` (`cmd /C` on Windows), and again at most every
+  five minutes. If it fails, the client's call fails with `UNAVAILABLE` and
+  neither backend sees it. The command's error goes to the proxy log.
+- **The token never reaches the shadow.** The shadow gets the client's metadata
+  as it arrived. Report lines and divergence logs hold request messages, not
+  metadata, so the token is not written there either.
+- **Quota project.** User credentials (`gcloud auth login`) need a project to
+  bill quota to. `--primary-quota-project` sends it as `x-goog-user-project`.
+  A service account token does not need it.
+- **Security Rules do not apply.** Every call reaches production with the
+  token command's identity, which IAM authorizes as that principal, so a web
+  or mobile client's calls are not checked against its rules. Compare data
+  access, not rules enforcement.
+- **One API per primary.** Production Datastore is a different host
+  (`https://datastore.googleapis.com`). To shadow both APIs, run one proxy for
+  each, and point `FIRESTORE_EMULATOR_HOST` and `DATASTORE_EMULATOR_HOST` at
+  the matching proxy.
+- **HTTP/1.1 is not relayed** to a TLS primary. Such connections are closed.
+
+The proxy reads and writes the production database with the token's
+permissions, and everything the application does reaches it. Use a project
+made for testing, or a token whose principal can only touch test data.
+
+Start the shadow from the same data. `gcloud firestore export` and then
+`fireup local seed` gives `fireup local` the production documents.
 
 ## What is compared
 
@@ -128,25 +179,27 @@ one at a time.
   delivers a change is a matter of timing, not of contract. The writes a
   listener sees still reach the shadow through the RPCs that made them.
 - **HTTP/1.1** (the Auth REST surface, `/health`). These connections are
-  relayed to the primary byte for byte. Point `FIREBASE_AUTH_EMULATOR_HOST`
-  wherever the application already points it.
+  relayed to a plaintext primary byte for byte, and closed when the primary is
+  TLS. Point `FIREBASE_AUTH_EMULATOR_HOST` wherever the application already
+  points it.
 - **Ids allocated by the server.** These are left out of the comparison but
   not paired. A later Datastore read by an id that the primary allocated finds
   nothing on the shadow and diverges. Use named keys, or client-allocated ids,
   for entities you want to compare reads of.
-- **TLS.** Both backends are dialled in plaintext, which is what emulators and
-  `fireup local` speak. Production Firestore cannot be the primary. All
-  request metadata, including `authorization`, is sent to both backends in
-  plaintext. Point `--shadow` only at a host you would trust with the
-  primary's traffic.
+- **Plaintext metadata.** A `host:port` backend is dialled in plaintext, as
+  emulators and `fireup local` expect. Client request metadata, including
+  `authorization`, goes to the shadow, and to the primary unless
+  `--primary-token-command` replaces it. Point `--shadow` only at a host you
+  would trust with the primary's traffic.
 
 ## Tests
 
 `tests/shadow_proxy_tests.rs` runs two in-memory `fireup local` servers behind
 the proxy. It covers agreement and mirroring, a planted divergence (the client
 still gets the primary), Firestore and Datastore transactions, page-token and
-cursor paging, a shadow that is down, error-code comparison, HTTP/1.1 relay, and
-the report file. Unit tests for the views and the pairing live next to the code
+cursor paging, a shadow that is down, error-code comparison, HTTP/1.1 relay,
+the report file, and that the token command's token reaches the primary and
+never the shadow. Unit tests for the views and the pairing live next to the code
 in `src/shadow/`.
 
 The official SDK smoke tests have also been run through the proxy against two
@@ -156,3 +209,10 @@ The official SDK smoke tests have also been run through the proxy against two
 |---|---|---|---|---|
 | `tests/local-smoke/smoke.mjs` (`@google-cloud/firestore`) | 51/51 | 104 | 8, all concurrent increments (above) | 4 (`Listen`) |
 | `tests/local-smoke-datastore/smoke.mjs` (`@google-cloud/datastore`) | 30/30 | 47 | 0 | 0 |
+
+Against production, without credentials on the test host: the Node SDK read a
+document through the proxy with `--primary https://firestore.googleapis.com`
+and a placeholder token. Google answered `UNAUTHENTICATED` (code 16), which
+shows the TLS connection works and that the token command's value is what
+reached it. The shadow answered normally, and the proxy reported the call as
+diverging. A run with real credentials has not been recorded here.

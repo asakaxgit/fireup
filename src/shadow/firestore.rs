@@ -501,10 +501,11 @@ impl Firestore for FirestoreShadow {
     ) -> Result<Response<Self::WriteStream>, Status> {
         self.mirror.report.record_unshadowed(rpc!("Write"));
         let (metadata, _, requests) = request.into_parts();
-        let response = self
-            .primary()
-            .write(super::outgoing(&metadata, requests.map_while(Result::ok)))
+        let request = self
+            .mirror
+            .to_primary(&metadata, requests.map_while(Result::ok))
             .await?;
+        let response = self.primary().write(request).await?;
         Ok(response.map(|stream| Box::pin(stream) as BoxStream<WriteResponse>))
     }
 
@@ -519,10 +520,11 @@ impl Firestore for FirestoreShadow {
     ) -> Result<Response<Self::ListenStream>, Status> {
         self.mirror.report.record_unshadowed(rpc!("Listen"));
         let (metadata, _, requests) = request.into_parts();
-        let response = self
-            .primary()
-            .listen(super::outgoing(&metadata, requests.map_while(Result::ok)))
+        let request = self
+            .mirror
+            .to_primary(&metadata, requests.map_while(Result::ok))
             .await?;
+        let response = self.primary().listen(request).await?;
         Ok(response.map(|stream| Box::pin(stream) as BoxStream<ListenResponse>))
     }
 

@@ -233,7 +233,8 @@ emulator Google ships and the raw per-row answers are committed in
 - Every unsupported feature is an explicit error, never a wrong answer — see the
   [fidelity matrix](docs/local/README.md#fidelity-matrix)
 - Shadow-test it on real traffic: `fireup shadow` answers from your current
-  backend, mirrors each call to Fireup, and reports every difference — see
+  backend (an emulator, or production Firestore), mirrors each call to Fireup,
+  and reports every difference — see
   [docs/local/SHADOW.md](docs/local/SHADOW.md)
 
 ## Migrator CLI
