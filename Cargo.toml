@@ -108,6 +108,10 @@ name = "cli_exit_code_tests"
 path = "tests/cli_exit_code_tests.rs"
 
 [[test]]
+name = "cli_version_tests"
+path = "tests/cli_version_tests.rs"
+
+[[test]]
 name = "library_api_tests"
 path = "tests/library_api_tests.rs"
 

@@ -74,9 +74,8 @@ check:
 - [ ] Set `version` in `Cargo.toml` and run `cargo build` (without
       `--locked`) so `Cargo.lock` follows. Then run `cargo build --locked` to
       confirm both files agree, and commit both.
-- [ ] Set the same version in `#[command(version = "…")]` in `src/main.rs`,
-      which is a literal and does not follow `Cargo.toml`. Then check that
-      `fireup --version` prints it.
+- [ ] Check that `fireup --version` prints the new version. It reads the
+      `Cargo.toml` version at build time; `cli_version_tests` asserts this.
 - [ ] Update the version and "Last Updated" lines in `PROJECT_STATUS.md`.
 - [ ] `docs/licenses/FIREBASE_GCP_LOCAL.md` is current: every
       Google/Firebase dependency and proto pin in the release is in the ledger.
@@ -87,7 +86,7 @@ check:
 - [ ] Tag the merged release commit `v<version>` and create the GitHub
       release from it. Mark candidates as pre-releases.
 - [ ] Candidates only: after tagging, open a pull request that puts
-      `Cargo.toml`, `Cargo.lock`, `src/main.rs` and `PROJECT_STATUS.md` back
+      `Cargo.toml`, `Cargo.lock` and `PROJECT_STATUS.md` back
       to `0.1.0`. The tag keeps pointing at the candidate commit.
 - [ ] The notes are the version's CHANGELOG section, plus:
   - install instructions (`cargo install --git … --tag v<version>` for
