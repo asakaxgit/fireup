@@ -10,7 +10,9 @@ use std::path::PathBuf;
 // `leveldb_parser`, `schema_analyzer`, `data_importer` and `monitoring` into the
 // binary — 19,000 lines, including the generated protobuf stubs — and made
 // everything the CLI happens not to call look like dead code inside that copy.
-use fireup::{data_importer, error, leveldb_parser, local, monitoring, schema_analyzer, types};
+use fireup::{
+    data_importer, error, leveldb_parser, local, monitoring, schema_analyzer, shadow, types,
+};
 
 use error::FireupError;
 use leveldb_parser::{LevelDBParser, BackupValidatorImpl, ValidationResult};
@@ -241,6 +243,44 @@ LOCAL DEVELOPMENT ONLY: the auth surface mints unsigned ID tokens and checks no 
         #[arg(long, default_value_t = local::LocalConfig::DEFAULT_MAX_CONNECTIONS, global = true)]
         max_connections: usize,
     },
+
+    /// Proxy SDK traffic to a primary backend and mirror it to Fireup, reporting every difference
+    #[command(long_about = "Listen for Firestore and Datastore gRPC calls, forward each one to the primary backend, and answer with the primary's response. Send the same call to the shadow backend (normally `fireup local`) as well, compare the two answers, and report every call where they differ. The client only ever sees the primary, so a shadow that is wrong, slow, or down cannot break it.
+
+    fireup local --port 4589 &
+    fireup shadow --primary 127.0.0.1:8080 --shadow 127.0.0.1:4589 --report shadow.jsonl
+    export FIRESTORE_EMULATOR_HOST=127.0.0.1:4590
+    export DATASTORE_EMULATOR_HOST=127.0.0.1:4590
+
+Transaction ids, page tokens, and Datastore query cursors are paired between the two sides, so a transaction or a paged listing works on both. Answers are compared without the values each side stamps for itself: commit and read times, versions, server timestamps, allocated ids, and the bytes of opaque tokens. Errors are compared by status code.
+
+Not shadowed: the bidirectional Listen and Write streams go to the primary only, and HTTP/1.1 connections (the Auth REST surface, health checks) are relayed to the primary unchanged. Both backends are dialled in plaintext, as emulators and `fireup local` expect.")]
+    Shadow {
+        /// Address to bind (default: loopback only)
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+
+        /// Port to listen on
+        #[arg(short, long, default_value_t = shadow::DEFAULT_PORT)]
+        port: u16,
+
+        /// host:port of the backend whose answers the client receives
+        #[arg(long, value_name = "HOST:PORT")]
+        primary: String,
+
+        /// host:port of the backend under test, normally `fireup local`
+        #[arg(long, value_name = "HOST:PORT")]
+        shadow: String,
+
+        /// Append every divergence to this file, one JSON object per line
+        #[arg(long, value_name = "FILE")]
+        report: Option<PathBuf>,
+
+        /// How long the shadow may take to answer one call, in milliseconds,
+        /// before the call counts as diverging
+        #[arg(long, value_name = "MS", default_value_t = shadow::DEFAULT_SHADOW_TIMEOUT.as_millis() as u64)]
+        shadow_timeout_ms: u64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -432,6 +472,27 @@ async fn main() -> Result<()> {
 
             if let Err(e) = outcome {
                 eprintln!("fireup local failed: {e:#}");
+                std::process::exit(1);
+            }
+        }
+        Commands::Shadow {
+            host,
+            port,
+            primary,
+            shadow: shadow_backend,
+            report,
+            shadow_timeout_ms,
+        } => {
+            let addr: std::net::SocketAddr = format!("{host}:{port}")
+                .parse()
+                .map_err(|e| anyhow::anyhow!("invalid bind address {host}:{port}: {e}"))?;
+
+            let mut config = shadow::ShadowConfig::new(addr, primary, shadow_backend);
+            config.report_path = report;
+            config.shadow_timeout = std::time::Duration::from_millis(shadow_timeout_ms);
+
+            if let Err(e) = shadow::serve(config).await {
+                eprintln!("fireup shadow failed: {e:#}");
                 std::process::exit(1);
             }
         }

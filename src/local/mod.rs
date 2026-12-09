@@ -314,7 +314,7 @@ async fn dispatch_connection(
 /// `Some(true)` for HTTP/2, `Some(false)` for anything else (treated as
 /// HTTP/1.1, which answers with a parse error if it is not), `None` if the
 /// connection never sent enough to tell.
-async fn peek_is_http2(stream: &TcpStream) -> Option<bool> {
+pub(crate) async fn peek_is_http2(stream: &TcpStream) -> Option<bool> {
     let mut preface = [0u8; 4];
     let deadline = tokio::time::Instant::now() + PROTOCOL_PEEK_TIMEOUT;
 

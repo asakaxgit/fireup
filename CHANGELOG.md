@@ -13,6 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `fireup shadow`, a proxy for testing Fireup on an application's real
+  traffic. It forwards each Firestore and Datastore gRPC call to the primary
+  backend and answers with the primary's response. It sends the same call to
+  the shadow, normally `fireup local`, and reports every call where the two
+  answers differ: as a `warn` log line, and with `--report` as a JSON Lines
+  file. Transaction ids, page tokens and Datastore cursors are paired between
+  the two sides, so transactions and paging work on both. Answers are compared
+  without times, versions, server timestamps or allocated ids. `Listen` and
+  `Write` are passed through unshadowed, and HTTP/1.1 is relayed to the
+  primary. See `docs/local/SHADOW.md`.
 - `tests/recorded-oracle/live-export-diff.mjs` reads the seeded dataset back
   from Firestore with batched reads and compares each field against its
   PostgreSQL column. `live-export-seed.mjs --emulator` seeds the Firestore

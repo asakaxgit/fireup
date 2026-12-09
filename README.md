@@ -232,6 +232,9 @@ emulator Google ships and the raw per-row answers are committed in
 - Seed it straight from an export: `fireup local seed`
 - Every unsupported feature is an explicit error, never a wrong answer — see the
   [fidelity matrix](docs/local/README.md#fidelity-matrix)
+- Shadow-test it on real traffic: `fireup shadow` answers from your current
+  backend, mirrors each call to Fireup, and reports every difference — see
+  [docs/local/SHADOW.md](docs/local/SHADOW.md)
 
 ## Migrator CLI
 
@@ -342,6 +345,7 @@ start.
 | [docs/decisions/reassessment-sql-query-engine.md](docs/decisions/reassessment-sql-query-engine.md) | Intake + quarterly cadence for re-assessing ADR 001 |
 | [docs/local/END_TO_END.md](docs/local/END_TO_END.md) | The end-to-end workflow: export → SQL tables → live API → SQL, and its fidelity gaps |
 | [docs/local/README.md](docs/local/README.md) | `fireup local`: flags, fidelity matrix, auth surface, storage layout, tests |
+| [docs/local/SHADOW.md](docs/local/SHADOW.md) | `fireup shadow`: mirror live SDK traffic to Fireup and report where it answers differently |
 | [PROJECT_STATUS.md](PROJECT_STATUS.md) | What is proven, what is not, and the residual risks |
 | [CHANGELOG.md](CHANGELOG.md) | Notable changes, including the SQL-engine design announcement |
 | [DEPLOYMENT.md](DEPLOYMENT.md) | Running the migrator against the local PostgreSQL container: compose defaults, the `.env` renames that break it, where rows land, live and inert configuration |
@@ -390,6 +394,7 @@ src/
     ├── postgres_store.rs# The durable Store implementation
     ├── seed.rs          # export → store
     └── ...              # See docs/local/README.md#layout
+└── shadow/              # The shadow-testing proxy (`fireup shadow`)
 
 demo/                    # The end-to-end demo's SDK and SQL halves
 docs/local/              # Local data plane documentation

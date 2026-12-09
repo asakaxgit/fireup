@@ -1,0 +1,631 @@
+//! The `google.firestore.v1.Firestore` side of the shadow proxy.
+
+use std::sync::Arc;
+
+use tokio_stream::StreamExt;
+use tonic::transport::Channel;
+use tonic::{Request, Response, Status, Streaming};
+
+use super::{as_is, first_present, nothing_to_learn, present, BoxStream, Mirror, Page};
+use crate::protos::google::firestore::v1::firestore_client::FirestoreClient;
+use crate::protos::google::firestore::v1::firestore_server::Firestore;
+use crate::protos::google::firestore::v1::{
+    batch_get_documents_request, batch_get_documents_response, execute_pipeline_request,
+    get_document_request, list_documents_request, run_aggregation_query_request, run_query_request,
+    transaction_options, value::ValueType, AggregationResult, BatchGetDocumentsRequest,
+    BatchGetDocumentsResponse, BatchWriteRequest, BatchWriteResponse, BeginTransactionRequest,
+    BeginTransactionResponse, CommitRequest, CommitResponse, CreateDocumentRequest, Cursor,
+    DeleteDocumentRequest, Document, ExecutePipelineRequest, ExecutePipelineResponse,
+    GetDocumentRequest, ListCollectionIdsRequest, ListCollectionIdsResponse, ListDocumentsRequest,
+    ListDocumentsResponse, ListenRequest, ListenResponse, PartitionQueryRequest,
+    PartitionQueryResponse, RollbackRequest, RunAggregationQueryRequest,
+    RunAggregationQueryResponse, RunQueryRequest, RunQueryResponse, TransactionOptions,
+    UpdateDocumentRequest, Value, WriteRequest, WriteResponse, WriteResult,
+};
+
+/// Fully qualified name of a Firestore RPC, as it appears in the report.
+macro_rules! rpc {
+    ($name:literal) => {
+        concat!("google.firestore.v1.Firestore/", $name)
+    };
+}
+
+/// Proxies Firestore calls to the primary and mirrors them to the shadow.
+pub struct FirestoreShadow {
+    mirror: Arc<Mirror>,
+}
+
+impl FirestoreShadow {
+    pub(crate) fn new(mirror: Arc<Mirror>) -> Self {
+        Self { mirror }
+    }
+
+    fn primary(&self) -> FirestoreClient<Channel> {
+        FirestoreClient::new(self.mirror.primary.clone())
+    }
+
+    fn shadow(&self) -> FirestoreClient<Channel> {
+        FirestoreClient::new(self.mirror.shadow.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rewriting the shadow's copy of a request: every opaque value the client got
+// from the primary is swapped for the one the shadow minted.
+
+fn rewrite_options(mirror: &Mirror, options: &mut TransactionOptions) {
+    if let Some(transaction_options::Mode::ReadWrite(read_write)) = &mut options.mode {
+        mirror
+            .transactions
+            .translate(&mut read_write.retry_transaction);
+    }
+}
+
+fn rewrite_get(mirror: &Mirror, request: &mut GetDocumentRequest) {
+    if let Some(get_document_request::ConsistencySelector::Transaction(id)) =
+        &mut request.consistency_selector
+    {
+        mirror.transactions.translate(id);
+    }
+}
+
+fn rewrite_list(mirror: &Mirror, request: &mut ListDocumentsRequest) {
+    mirror.page_tokens.translate_str(&mut request.page_token);
+    if let Some(list_documents_request::ConsistencySelector::Transaction(id)) =
+        &mut request.consistency_selector
+    {
+        mirror.transactions.translate(id);
+    }
+}
+
+fn rewrite_batch_get(mirror: &Mirror, request: &mut BatchGetDocumentsRequest) {
+    use batch_get_documents_request::ConsistencySelector;
+    match &mut request.consistency_selector {
+        Some(ConsistencySelector::Transaction(id)) => mirror.transactions.translate(id),
+        Some(ConsistencySelector::NewTransaction(options)) => rewrite_options(mirror, options),
+        _ => {}
+    }
+}
+
+fn rewrite_begin(mirror: &Mirror, request: &mut BeginTransactionRequest) {
+    if let Some(options) = &mut request.options {
+        rewrite_options(mirror, options);
+    }
+}
+
+fn rewrite_commit(mirror: &Mirror, request: &mut CommitRequest) {
+    mirror.transactions.translate(&mut request.transaction);
+}
+
+fn rewrite_rollback(mirror: &Mirror, request: &mut RollbackRequest) {
+    mirror.transactions.translate(&mut request.transaction);
+}
+
+fn rewrite_query(mirror: &Mirror, request: &mut RunQueryRequest) {
+    use run_query_request::ConsistencySelector;
+    match &mut request.consistency_selector {
+        Some(ConsistencySelector::Transaction(id)) => mirror.transactions.translate(id),
+        Some(ConsistencySelector::NewTransaction(options)) => rewrite_options(mirror, options),
+        _ => {}
+    }
+}
+
+fn rewrite_pipeline(mirror: &Mirror, request: &mut ExecutePipelineRequest) {
+    use execute_pipeline_request::ConsistencySelector;
+    match &mut request.consistency_selector {
+        Some(ConsistencySelector::Transaction(id)) => mirror.transactions.translate(id),
+        Some(ConsistencySelector::NewTransaction(options)) => rewrite_options(mirror, options),
+        _ => {}
+    }
+}
+
+fn rewrite_aggregation(mirror: &Mirror, request: &mut RunAggregationQueryRequest) {
+    use run_aggregation_query_request::ConsistencySelector;
+    match &mut request.consistency_selector {
+        Some(ConsistencySelector::Transaction(id)) => mirror.transactions.translate(id),
+        Some(ConsistencySelector::NewTransaction(options)) => rewrite_options(mirror, options),
+        _ => {}
+    }
+}
+
+fn rewrite_partition(mirror: &Mirror, request: &mut PartitionQueryRequest) {
+    mirror.page_tokens.translate_str(&mut request.page_token);
+}
+
+fn rewrite_collection_ids(mirror: &Mirror, request: &mut ListCollectionIdsRequest) {
+    mirror.page_tokens.translate_str(&mut request.page_token);
+}
+
+// ---------------------------------------------------------------------------
+// Learning: pair the opaque values both sides answered with.
+
+fn learn_begin(
+    mirror: &Mirror,
+    primary: Result<&BeginTransactionResponse, &Status>,
+    shadow: Result<&BeginTransactionResponse, &Status>,
+) {
+    if let (Ok(primary), Ok(shadow)) = (primary, shadow) {
+        mirror
+            .transactions
+            .learn(&primary.transaction, &shadow.transaction);
+    }
+}
+
+fn learn_list(
+    mirror: &Mirror,
+    primary: Result<&ListDocumentsResponse, &Status>,
+    shadow: Result<&ListDocumentsResponse, &Status>,
+) {
+    if let (Ok(primary), Ok(shadow)) = (primary, shadow) {
+        mirror.page_tokens.learn(
+            primary.next_page_token.as_bytes(),
+            shadow.next_page_token.as_bytes(),
+        );
+    }
+}
+
+fn learn_partition(
+    mirror: &Mirror,
+    primary: Result<&PartitionQueryResponse, &Status>,
+    shadow: Result<&PartitionQueryResponse, &Status>,
+) {
+    if let (Ok(primary), Ok(shadow)) = (primary, shadow) {
+        mirror.page_tokens.learn(
+            primary.next_page_token.as_bytes(),
+            shadow.next_page_token.as_bytes(),
+        );
+    }
+}
+
+fn learn_collection_ids(
+    mirror: &Mirror,
+    primary: Result<&ListCollectionIdsResponse, &Status>,
+    shadow: Result<&ListCollectionIdsResponse, &Status>,
+) {
+    if let (Ok(primary), Ok(shadow)) = (primary, shadow) {
+        mirror.page_tokens.learn(
+            primary.next_page_token.as_bytes(),
+            shadow.next_page_token.as_bytes(),
+        );
+    }
+}
+
+fn learn_batch_get(
+    mirror: &Mirror,
+    primary: &[BatchGetDocumentsResponse],
+    shadow: &[BatchGetDocumentsResponse],
+) {
+    mirror.transactions.learn(
+        first_present(primary.iter().map(|r| r.transaction.as_slice())),
+        first_present(shadow.iter().map(|r| r.transaction.as_slice())),
+    );
+}
+
+fn learn_query(mirror: &Mirror, primary: &[RunQueryResponse], shadow: &[RunQueryResponse]) {
+    mirror.transactions.learn(
+        first_present(primary.iter().map(|r| r.transaction.as_slice())),
+        first_present(shadow.iter().map(|r| r.transaction.as_slice())),
+    );
+}
+
+fn learn_pipeline(
+    mirror: &Mirror,
+    primary: &[ExecutePipelineResponse],
+    shadow: &[ExecutePipelineResponse],
+) {
+    mirror.transactions.learn(
+        first_present(primary.iter().map(|r| r.transaction.as_slice())),
+        first_present(shadow.iter().map(|r| r.transaction.as_slice())),
+    );
+}
+
+fn learn_aggregation(
+    mirror: &Mirror,
+    primary: &[RunAggregationQueryResponse],
+    shadow: &[RunAggregationQueryResponse],
+) {
+    mirror.transactions.learn(
+        first_present(primary.iter().map(|r| r.transaction.as_slice())),
+        first_present(shadow.iter().map(|r| r.transaction.as_slice())),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Views: what of each answer is compared.
+
+/// A document without its create and update times, which each backend stamps
+/// from its own clock.
+fn document(document: &Document) -> Document {
+    Document {
+        create_time: None,
+        update_time: None,
+        ..document.clone()
+    }
+}
+
+/// A write result without its update time, and with every timestamp a
+/// transform produced blanked: a `serverTimestamp` is each backend's own clock.
+fn write_result(result: &WriteResult) -> WriteResult {
+    WriteResult {
+        update_time: None,
+        transform_results: result
+            .transform_results
+            .iter()
+            .map(|value| match value.value_type {
+                Some(ValueType::TimestampValue(_)) => Value {
+                    value_type: Some(ValueType::TimestampValue(Default::default())),
+                },
+                _ => value.clone(),
+            })
+            .collect(),
+    }
+}
+
+fn nothing<T>(_: &T) {}
+
+fn documents_page(response: &ListDocumentsResponse) -> Page<Document> {
+    Page {
+        items: response.documents.iter().map(document).collect(),
+        more_pages: !response.next_page_token.is_empty(),
+    }
+}
+
+fn partitions_page(response: &PartitionQueryResponse) -> Page<Cursor> {
+    Page {
+        items: response.partitions.clone(),
+        more_pages: !response.next_page_token.is_empty(),
+    }
+}
+
+fn collection_ids_page(response: &ListCollectionIdsResponse) -> Page<String> {
+    Page {
+        items: response.collection_ids.clone(),
+        more_pages: !response.next_page_token.is_empty(),
+    }
+}
+
+fn began(response: &BeginTransactionResponse) -> bool {
+    present(&response.transaction)
+}
+
+fn committed(response: &CommitResponse) -> Vec<WriteResult> {
+    response.write_results.iter().map(write_result).collect()
+}
+
+#[derive(Debug, PartialEq)]
+pub struct BatchWriteView {
+    pub write_results: Vec<WriteResult>,
+    /// Status code per write; messages are free text.
+    pub codes: Vec<i32>,
+}
+
+fn batch_written(response: &BatchWriteResponse) -> BatchWriteView {
+    BatchWriteView {
+        write_results: response.write_results.iter().map(write_result).collect(),
+        codes: response.status.iter().map(|status| status.code).collect(),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct BatchGetView {
+    pub transaction: bool,
+    /// Sorted by name: the API does not promise an order.
+    pub found: Vec<Document>,
+    pub missing: Vec<String>,
+}
+
+fn batch_got(responses: &[BatchGetDocumentsResponse]) -> BatchGetView {
+    use batch_get_documents_response::Result as Got;
+    let mut found = Vec::new();
+    let mut missing = Vec::new();
+    for response in responses {
+        match &response.result {
+            Some(Got::Found(found_document)) => found.push(document(found_document)),
+            Some(Got::Missing(name)) => missing.push(name.clone()),
+            None => {}
+        }
+    }
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    missing.sort();
+    BatchGetView {
+        transaction: responses.iter().any(|r| present(&r.transaction)),
+        found,
+        missing,
+    }
+}
+
+/// A query's results, without the progress-only messages in between: how
+/// often a backend reports its read time while scanning is its own business.
+#[derive(Debug, PartialEq)]
+pub struct QueryView {
+    pub transaction: bool,
+    pub documents: Vec<Document>,
+    pub skipped_results: i32,
+}
+
+fn queried(responses: &[RunQueryResponse]) -> QueryView {
+    QueryView {
+        transaction: responses.iter().any(|r| present(&r.transaction)),
+        documents: responses
+            .iter()
+            .filter_map(|r| r.document.as_ref())
+            .map(document)
+            .collect(),
+        skipped_results: responses.iter().map(|r| r.skipped_results).sum(),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct PipelineView {
+    pub transaction: bool,
+    pub results: Vec<Document>,
+}
+
+fn piped(responses: &[ExecutePipelineResponse]) -> PipelineView {
+    PipelineView {
+        transaction: responses.iter().any(|r| present(&r.transaction)),
+        results: responses
+            .iter()
+            .flat_map(|r| r.results.iter())
+            .map(document)
+            .collect(),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct AggregationView {
+    pub transaction: bool,
+    pub results: Vec<AggregationResult>,
+}
+
+fn aggregated(responses: &[RunAggregationQueryResponse]) -> AggregationView {
+    AggregationView {
+        transaction: responses.iter().any(|r| present(&r.transaction)),
+        results: responses.iter().filter_map(|r| r.result.clone()).collect(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+#[tonic::async_trait]
+impl Firestore for FirestoreShadow {
+    async fn get_document(
+        &self,
+        request: Request<GetDocumentRequest>,
+    ) -> Result<Response<Document>, Status> {
+        mirror_unary!(self, get_document, rpc!("GetDocument"), request,
+            rewrite: rewrite_get, learn: nothing_to_learn, view: document)
+    }
+
+    async fn list_documents(
+        &self,
+        request: Request<ListDocumentsRequest>,
+    ) -> Result<Response<ListDocumentsResponse>, Status> {
+        mirror_unary!(self, list_documents, rpc!("ListDocuments"), request,
+            rewrite: rewrite_list, learn: learn_list, view: documents_page)
+    }
+
+    async fn update_document(
+        &self,
+        request: Request<UpdateDocumentRequest>,
+    ) -> Result<Response<Document>, Status> {
+        mirror_unary!(self, update_document, rpc!("UpdateDocument"), request,
+            rewrite: as_is, learn: nothing_to_learn, view: document)
+    }
+
+    async fn delete_document(
+        &self,
+        request: Request<DeleteDocumentRequest>,
+    ) -> Result<Response<()>, Status> {
+        mirror_unary!(self, delete_document, rpc!("DeleteDocument"), request,
+            rewrite: as_is, learn: nothing_to_learn, view: nothing)
+    }
+
+    type BatchGetDocumentsStream = BoxStream<BatchGetDocumentsResponse>;
+
+    async fn batch_get_documents(
+        &self,
+        request: Request<BatchGetDocumentsRequest>,
+    ) -> Result<Response<Self::BatchGetDocumentsStream>, Status> {
+        mirror_streaming!(self, batch_get_documents, rpc!("BatchGetDocuments"), request,
+            rewrite: rewrite_batch_get, learn: learn_batch_get, view: batch_got)
+    }
+
+    async fn begin_transaction(
+        &self,
+        request: Request<BeginTransactionRequest>,
+    ) -> Result<Response<BeginTransactionResponse>, Status> {
+        mirror_unary!(self, begin_transaction, rpc!("BeginTransaction"), request,
+            rewrite: rewrite_begin, learn: learn_begin, view: began)
+    }
+
+    async fn commit(
+        &self,
+        request: Request<CommitRequest>,
+    ) -> Result<Response<CommitResponse>, Status> {
+        mirror_unary!(self, commit, rpc!("Commit"), request,
+            rewrite: rewrite_commit, learn: nothing_to_learn, view: committed)
+    }
+
+    async fn rollback(&self, request: Request<RollbackRequest>) -> Result<Response<()>, Status> {
+        mirror_unary!(self, rollback, rpc!("Rollback"), request,
+            rewrite: rewrite_rollback, learn: nothing_to_learn, view: nothing)
+    }
+
+    type RunQueryStream = BoxStream<RunQueryResponse>;
+
+    async fn run_query(
+        &self,
+        request: Request<RunQueryRequest>,
+    ) -> Result<Response<Self::RunQueryStream>, Status> {
+        mirror_streaming!(self, run_query, rpc!("RunQuery"), request,
+            rewrite: rewrite_query, learn: learn_query, view: queried)
+    }
+
+    type ExecutePipelineStream = BoxStream<ExecutePipelineResponse>;
+
+    async fn execute_pipeline(
+        &self,
+        request: Request<ExecutePipelineRequest>,
+    ) -> Result<Response<Self::ExecutePipelineStream>, Status> {
+        mirror_streaming!(self, execute_pipeline, rpc!("ExecutePipeline"), request,
+            rewrite: rewrite_pipeline, learn: learn_pipeline, view: piped)
+    }
+
+    type RunAggregationQueryStream = BoxStream<RunAggregationQueryResponse>;
+
+    async fn run_aggregation_query(
+        &self,
+        request: Request<RunAggregationQueryRequest>,
+    ) -> Result<Response<Self::RunAggregationQueryStream>, Status> {
+        mirror_streaming!(self, run_aggregation_query, rpc!("RunAggregationQuery"), request,
+            rewrite: rewrite_aggregation, learn: learn_aggregation, view: aggregated)
+    }
+
+    async fn partition_query(
+        &self,
+        request: Request<PartitionQueryRequest>,
+    ) -> Result<Response<PartitionQueryResponse>, Status> {
+        mirror_unary!(self, partition_query, rpc!("PartitionQuery"), request,
+            rewrite: rewrite_partition, learn: learn_partition, view: partitions_page)
+    }
+
+    type WriteStream = BoxStream<WriteResponse>;
+
+    /// Passed through unshadowed: a write stream is a conversation whose stream
+    /// tokens tie each request to the previous response, so mirroring it means
+    /// running a second conversation in lockstep. Not done yet.
+    async fn write(
+        &self,
+        request: Request<Streaming<WriteRequest>>,
+    ) -> Result<Response<Self::WriteStream>, Status> {
+        self.mirror.report.record_unshadowed(rpc!("Write"));
+        let (metadata, _, requests) = request.into_parts();
+        let response = self
+            .primary()
+            .write(super::outgoing(&metadata, requests.map_while(Result::ok)))
+            .await?;
+        Ok(response.map(|stream| Box::pin(stream) as BoxStream<WriteResponse>))
+    }
+
+    type ListenStream = BoxStream<ListenResponse>;
+
+    /// Passed through unshadowed: a listener never ends, and when each side
+    /// delivers a change is timing, not contract. Writes the listener observes
+    /// still reach the shadow through the RPCs that made them.
+    async fn listen(
+        &self,
+        request: Request<Streaming<ListenRequest>>,
+    ) -> Result<Response<Self::ListenStream>, Status> {
+        self.mirror.report.record_unshadowed(rpc!("Listen"));
+        let (metadata, _, requests) = request.into_parts();
+        let response = self
+            .primary()
+            .listen(super::outgoing(&metadata, requests.map_while(Result::ok)))
+            .await?;
+        Ok(response.map(|stream| Box::pin(stream) as BoxStream<ListenResponse>))
+    }
+
+    async fn list_collection_ids(
+        &self,
+        request: Request<ListCollectionIdsRequest>,
+    ) -> Result<Response<ListCollectionIdsResponse>, Status> {
+        mirror_unary!(self, list_collection_ids, rpc!("ListCollectionIds"), request,
+            rewrite: rewrite_collection_ids, learn: learn_collection_ids, view: collection_ids_page)
+    }
+
+    async fn batch_write(
+        &self,
+        request: Request<BatchWriteRequest>,
+    ) -> Result<Response<BatchWriteResponse>, Status> {
+        mirror_unary!(self, batch_write, rpc!("BatchWrite"), request,
+            rewrite: as_is, learn: nothing_to_learn, view: batch_written)
+    }
+
+    async fn create_document(
+        &self,
+        request: Request<CreateDocumentRequest>,
+    ) -> Result<Response<Document>, Status> {
+        mirror_unary!(self, create_document, rpc!("CreateDocument"), request,
+            rewrite: as_is, learn: nothing_to_learn, view: document)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prost_types::Timestamp;
+
+    fn timestamp(seconds: i64) -> Option<Timestamp> {
+        Some(Timestamp { seconds, nanos: 0 })
+    }
+
+    #[test]
+    fn documents_compare_without_their_clock_stamps() {
+        let at = |seconds| Document {
+            name: "projects/p/databases/(default)/documents/c/d".into(),
+            create_time: timestamp(seconds),
+            update_time: timestamp(seconds),
+            ..Default::default()
+        };
+        assert_eq!(document(&at(1)), document(&at(2)));
+    }
+
+    #[test]
+    fn server_timestamps_are_blanked_but_other_transform_results_are_kept() {
+        let result = |seconds, n| WriteResult {
+            update_time: timestamp(seconds),
+            transform_results: vec![
+                Value {
+                    value_type: Some(ValueType::TimestampValue(Timestamp { seconds, nanos: 0 })),
+                },
+                Value {
+                    value_type: Some(ValueType::IntegerValue(n)),
+                },
+            ],
+        };
+        assert_eq!(write_result(&result(1, 5)), write_result(&result(2, 5)));
+        assert_ne!(write_result(&result(1, 5)), write_result(&result(1, 6)));
+    }
+
+    #[test]
+    fn a_query_compares_its_documents_not_its_progress_messages() {
+        let found = RunQueryResponse {
+            document: Some(Document {
+                name: "d".into(),
+                ..Default::default()
+            }),
+            read_time: timestamp(1),
+            ..Default::default()
+        };
+        let progress = RunQueryResponse {
+            read_time: timestamp(2),
+            ..Default::default()
+        };
+        assert_eq!(queried(&[found.clone()]), queried(&[progress, found]));
+    }
+
+    #[test]
+    fn whether_a_transaction_was_returned_counts_but_its_bytes_do_not() {
+        let with = |id: &[u8]| BeginTransactionResponse {
+            transaction: id.to_vec(),
+        };
+        assert_eq!(began(&with(b"a")), began(&with(b"b")));
+        assert_ne!(began(&with(b"a")), began(&with(b"")));
+    }
+
+    #[test]
+    fn batch_get_ignores_the_order_documents_arrive_in() {
+        let found = |name: &str| BatchGetDocumentsResponse {
+            result: Some(batch_get_documents_response::Result::Found(Document {
+                name: name.into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        assert_eq!(
+            batch_got(&[found("a"), found("b")]),
+            batch_got(&[found("b"), found("a")])
+        );
+    }
+}
