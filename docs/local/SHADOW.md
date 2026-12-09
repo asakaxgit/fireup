@@ -43,7 +43,7 @@ through the proxy.
 |---|---|---|
 | `--primary HOST:PORT` | required | Backend whose answers the client receives |
 | `--shadow HOST:PORT` | required | Backend under test |
-| `--host`, `--port` | `127.0.0.1`, `4590` | Where the proxy listens |
+| `--host`, `--port` | `127.0.0.1`, `4590` | Where the proxy listens. Keep it on loopback: the proxy checks no credential, so anything that can reach the port can read and write both backends |
 | `--report FILE` | none | Append every divergence to this file as JSON Lines |
 | `--shadow-timeout-ms` | `30000` | How long the shadow may take on one call before the call counts as diverging |
 
@@ -57,6 +57,10 @@ one line:
 `primary` and `shadow` are the two answers as they were compared, described
 below, so the difference that counted is what the line shows. On Ctrl-C the
 proxy logs how many calls matched, diverged, and passed through unshadowed.
+
+The report lines and the `warn` log lines hold request and document contents.
+On unix a new report file is created readable by its owner only; an existing
+file keeps its permissions.
 
 ## What is compared
 
@@ -131,7 +135,10 @@ one at a time.
   nothing on the shadow and diverges. Use named keys, or client-allocated ids,
   for entities you want to compare reads of.
 - **TLS.** Both backends are dialled in plaintext, which is what emulators and
-  `fireup local` speak. Production Firestore cannot be the primary.
+  `fireup local` speak. Production Firestore cannot be the primary. All
+  request metadata, including `authorization`, is sent to both backends in
+  plaintext. Point `--shadow` only at a host you would trust with the
+  primary's traffic.
 
 ## Tests
 

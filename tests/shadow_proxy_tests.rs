@@ -552,6 +552,17 @@ async fn divergences_are_written_to_the_report_file() {
         .expect("shadow")
         .starts_with("NotFound"));
 
+    // The lines hold document contents, so only the owner may read them.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
     proxy.shutdown().await.expect("proxy shuts down");
     primary.shutdown().await.expect("primary shuts down");
     shadow_server.shutdown().await.expect("shadow shuts down");

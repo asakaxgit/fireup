@@ -254,7 +254,9 @@ LOCAL DEVELOPMENT ONLY: the auth surface mints unsigned ID tokens and checks no 
 
 Transaction ids, page tokens, and Datastore query cursors are paired between the two sides, so a transaction or a paged listing works on both. Answers are compared without the values each side stamps for itself: commit and read times, versions, server timestamps, allocated ids, and the bytes of opaque tokens. Errors are compared by status code.
 
-Not shadowed: the bidirectional Listen and Write streams go to the primary only, and HTTP/1.1 connections (the Auth REST surface, health checks) are relayed to the primary unchanged. Both backends are dialled in plaintext, as emulators and `fireup local` expect.")]
+Not shadowed: the bidirectional Listen and Write streams go to the primary only, and HTTP/1.1 connections (the Auth REST surface, health checks) are relayed to the primary unchanged. Both backends are dialled in plaintext, as emulators and `fireup local` expect.
+
+LOCAL DEVELOPMENT ONLY: the proxy checks no credential of its own, so anything that can reach the port can read and write both backends. All request metadata, including `authorization`, is sent to both backends in plaintext. The default bind is loopback; keep it that way, and point --shadow only at a host you would trust with the primary's traffic.")]
     Shadow {
         /// Address to bind (default: loopback only)
         #[arg(long, default_value = "127.0.0.1")]

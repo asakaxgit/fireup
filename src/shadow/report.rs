@@ -77,10 +77,15 @@ impl Report {
     /// A report that also appends every divergence to `path` as one JSON object
     /// per line. An existing file is appended to, not truncated, so a restarted
     /// proxy does not erase what the last run found.
+    ///
+    /// The lines hold request and document contents, so on unix a new file is
+    /// readable by its owner only.
     pub fn appending_to(path: &Path) -> Result<Self> {
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options
             .open(path)
             .with_context(|| format!("failed to open shadow report {}", path.display()))?;
         Ok(Self {
