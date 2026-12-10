@@ -132,11 +132,14 @@ answer is compared through a view:
 
 - **Left out:** create, update, read and commit times, Datastore versions,
   execution statistics, and Datastore `index_updates`. `serverTimestamp`
-  results are blanked, and so are ids each side allocated itself (Datastore
-  `AllocateIds` and keys allocated in `Commit`).
-- **Kept as present or absent:** transaction ids, page tokens, and cursors. The
+  results are blanked, and so are ids each side allocated itself (the last
+  id in a key from Datastore `AllocateIds` or `Commit`; the ids of its
+  ancestors came from the request and are compared).
+- **Kept as present or absent:** transaction ids, page tokens, and cursors,
+  including each Datastore query result's cursor and `skipped_cursor`. The
   bytes are each side's own. Whether a value came back at all is part of the
   contract: an empty `next_page_token` means there are no more pages.
+- **NaN equals NaN.** A double that is NaN on both sides matches.
 - **Compared as a set:** `BatchGetDocuments` results and Datastore `Lookup`
   results, which the API returns in no particular order.
 - **Query results:** documents and skipped counts only. Progress messages that
@@ -160,13 +163,29 @@ not guess.
 
 ## Ordering and latency
 
-The proxy waits for both answers before it replies to the client. Calls the
-application makes one after another therefore reach the shadow in the same
-order, and the shadow sees the same sequence of states as the primary.
-Server-streaming calls (`RunQuery`, `BatchGetDocuments`, …) are read to the end
-on both sides before the primary's stream is replayed to the client. The cost
-is that every call takes as long as the slower side, bounded by
-`--shadow-timeout-ms`. That suits a test environment, not production.
+The proxy replies to the client as soon as the primary answers. The shadow's
+copy of the call runs in the background, so a slow or stalled shadow adds no
+latency to the application. Server-streaming calls (`RunQuery`,
+`BatchGetDocuments`, …) are read to the end from the primary and then replayed
+to the client, so they take as long as the primary's whole stream.
+
+Background calls still reach the shadow in the order the application made
+them, where it made them one after another. A shadow call waits for every
+shadow call that was still running when its request reached the proxy. Only
+then does it swap in the shadow's own transaction id, page token, or cursor.
+So when the application commits with a transaction id it just got, or reads
+a document it just wrote, the shadow has already begun that transaction or
+applied that write.
+
+At most 1,024 shadow calls run at once. Past that, the shadow is too far
+behind, and further calls go to the primary only. They are counted as
+unshadowed and logged at `warn`. A transaction whose begin was not shadowed
+then diverges on the shadow. The shadow's copy of a call carries the client's
+deadline, if the client set one, as well as `--shadow-timeout-ms`.
+
+The report lags the application by however far behind the shadow is. On
+Ctrl-C the proxy gives running shadow calls up to five seconds to be compared
+before it logs the totals.
 
 Calls the application makes **concurrently** have no order between them, and
 each backend is free to apply them in a different one. When concurrent calls
@@ -176,11 +195,10 @@ the proxy reports them rather than hiding them. Read them as "ordered
 differently", not "wrong". For example, the official Node SDK smoke test
 (`tests/local-smoke/smoke.mjs`) fires ten concurrent `increment(1)` commits at
 one document. Run through the proxy against two `fireup local` servers, it
-passed 51/51 checks, and the proxy left 4 `Listen` streams unshadowed. Every
-divergence the proxy reported came from those ten commits: some commits
-returned a different counter value on each side. Two runs reported 8 and 10
-such divergences, with 104 and 102 calls matched. The counter document ended
-at `hits: 10` on both backends.
+passed 51/51 checks, and the proxy left 4 `Listen` streams unshadowed. Most
+divergences came from those ten commits: some commits returned a different
+counter value on each side. Runs have reported 8 to 10 of them. The counter
+document ended at `hits: 10` on both backends.
 To shadow-test without this effect, run the application's concurrent writers
 one at a time.
 
@@ -198,6 +216,16 @@ one at a time.
   not paired. A later Datastore read by an id that the primary allocated finds
   nothing on the shadow and diverges. Use named keys, or client-allocated ids,
   for entities you want to compare reads of.
+- **Update-time preconditions.** A write conditioned on `update_time` (or a
+  Datastore `base_version`) carries a time or version the primary returned.
+  It reaches the shadow unchanged, where it does not match, so the write
+  fails on the shadow and leaves it behind the primary.
+- **Server timestamps after the write.** A `serverTimestamp` result is blanked
+  in the write's own answer, but the stored value is each side's own clock, so
+  later reads of that field diverge.
+- **`CreateDocument` without a document id.** Each side picks its own id, so
+  the answers differ by name. The Node SDK's `add()` picks the id on the client
+  and is not affected.
 - **Plaintext metadata.** A `host:port` backend is dialled in plaintext, as
   emulators and `fireup local` expect. Client request metadata, including
   `authorization`, goes to the shadow, and to the primary unless
@@ -209,19 +237,27 @@ one at a time.
 `tests/shadow_proxy_tests.rs` runs two in-memory `fireup local` servers behind
 the proxy. It covers agreement and mirroring, a planted divergence (the client
 still gets the primary), Firestore and Datastore transactions, page-token and
-cursor paging, a shadow that is down, error-code comparison, HTTP/1.1 relay,
-the report file, that the token command's token reaches the primary and never
-the shadow, and that a token command refuses a non-loopback bind unless
-`--allow-non-loopback` is passed. Unit tests for the views and the pairing live next to the code
-in `src/shadow/`.
+cursor paging, a shadow that is down, a shadow that never answers (the
+client's short deadline is still met), a slow shadow that still gets a
+transaction and a read-after-write in order, error-code comparison, a listing
+over tonic's 4 MiB default, HTTP/1.1 relay and its shutdown, the report file,
+that the token command's token reaches the primary and never the shadow, and
+that a token command refuses a non-loopback bind unless
+`--allow-non-loopback` is passed. Unit tests for the views and the pairing live
+next to the code in `src/shadow/`.
 
 The official SDK smoke tests have also been run through the proxy against two
-`fireup local` servers. They are not part of CI:
+`fireup local` servers, one after the other through one proxy. They are not
+part of CI:
 
-| Suite | Checks | Calls matched | Diverged | Unshadowed |
-|---|---|---|---|---|
-| `tests/local-smoke/smoke.mjs` (`@google-cloud/firestore`) | 51/51 | 104 | 8, all concurrent increments (above) | 4 (`Listen`) |
-| `tests/local-smoke-datastore/smoke.mjs` (`@google-cloud/datastore`) | 30/30 | 47 | 0 | 0 |
+| Suite | Checks | Diverged | Unshadowed |
+|---|---|---|---|
+| `tests/local-smoke/smoke.mjs` (`@google-cloud/firestore`) | 51/51 | 12: 9 concurrent increments (above), 3 reads of a `serverTimestamp` field | 4 (`Listen`) |
+| `tests/local-smoke-datastore/smoke.mjs` (`@google-cloud/datastore`) | 30/30 | 1, a read of a server-set timestamp | 0 |
+
+Together, 146 calls matched. Every divergence is one of the expected kinds
+described above. The timestamp reads differ by a millisecond: the shadow
+applies each write a moment after the primary does.
 
 Against production, without credentials on the test host: the Node SDK read a
 document through the proxy with `--primary https://firestore.googleapis.com`

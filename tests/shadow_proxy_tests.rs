@@ -68,13 +68,20 @@ impl Rig {
             .expect("connect to proxy")
     }
 
-    fn summary(&self) -> Summary {
+    /// The report once every call so far has been compared.
+    async fn summary(&self) -> Summary {
+        self.proxy.settled().await;
         self.proxy.report.summary()
     }
 
+    async fn divergences(&self) -> Vec<shadow::Divergence> {
+        self.proxy.settled().await;
+        self.proxy.report.divergences()
+    }
+
     /// Fail with the divergences themselves rather than just a count.
-    fn assert_no_divergence(&self) {
-        let divergences = self.proxy.report.divergences();
+    async fn assert_no_divergence(&self) {
+        let divergences = self.divergences().await;
         assert!(
             divergences.is_empty(),
             "two identical backends diverged:\n{divergences:#?}"
@@ -171,9 +178,9 @@ async fn calls_that_agree_are_counted_and_reach_both_backends() {
         [format!("{ROOT}/users/alice")]
     );
 
-    rig.assert_no_divergence();
+    rig.assert_no_divergence().await;
     assert_eq!(
-        rig.summary(),
+        rig.summary().await,
         Summary {
             matched: 3,
             diverged: 0,
@@ -213,7 +220,7 @@ async fn a_divergence_is_reported_and_the_client_still_gets_the_primary() {
         "the client must see the primary's answer"
     );
 
-    let divergences = rig.proxy.report.divergences();
+    let divergences = rig.divergences().await;
     assert_eq!(divergences.len(), 1, "{divergences:#?}");
     assert_eq!(
         divergences[0].method,
@@ -274,7 +281,7 @@ async fn a_transaction_runs_on_both_sides_with_each_sides_own_id() {
         .await
         .expect("commit");
 
-    rig.assert_no_divergence();
+    rig.assert_no_divergence().await;
     let mut shadow = firestore_at(rig.shadow.addr).await;
     assert_eq!(
         query_names(&mut shadow, "users").await.len(),
@@ -318,7 +325,7 @@ async fn paging_through_a_listing_agrees_page_by_page() {
     }
 
     assert_eq!(seen, 3);
-    rig.assert_no_divergence();
+    rig.assert_no_divergence().await;
     rig.shutdown().await;
 }
 
@@ -345,6 +352,7 @@ async fn a_shadow_that_is_down_never_fails_the_client() {
         .await
         .expect("the primary's answer, whatever the shadow did");
 
+    proxy.settled().await;
     let divergences = proxy.report.divergences();
     assert_eq!(divergences.len(), 1, "{divergences:#?}");
     assert!(
@@ -372,8 +380,8 @@ async fn a_shadow_error_is_compared_by_code() {
         .expect_err("no such document");
     assert_eq!(missing.code(), Code::NotFound);
 
-    rig.assert_no_divergence();
-    assert_eq!(rig.summary().matched, 1);
+    rig.assert_no_divergence().await;
+    assert_eq!(rig.summary().await.matched, 1);
     rig.shutdown().await;
 }
 
@@ -488,7 +496,7 @@ async fn datastore_transactions_and_cursor_paging_agree() {
     }
 
     assert_eq!(seen, 4);
-    rig.assert_no_divergence();
+    rig.assert_no_divergence().await;
     rig.shutdown().await;
 }
 
@@ -543,6 +551,7 @@ async fn divergences_are_written_to_the_report_file() {
         .await
         .expect("the primary has it");
 
+    proxy.settled().await;
     let written = std::fs::read_to_string(&path).expect("report written");
     let line: serde_json::Value =
         serde_json::from_str(written.lines().next().expect("one line")).expect("JSON");
@@ -633,6 +642,7 @@ async fn the_token_command_reaches_the_primary_and_never_the_shadow() {
         "a query without client credentials is still authorized on the primary"
     );
 
+    proxy.settled().await;
     assert_eq!(
         *primary_saw.lock().expect("lock"),
         ["Bearer real-token", "Bearer real-token"]
@@ -695,4 +705,209 @@ async fn a_token_command_refuses_a_non_loopback_bind_unless_allowed() {
         .await
         .expect("the override binds");
     proxy.shutdown().await.expect("proxy shuts down");
+}
+
+#[tokio::test]
+async fn a_slow_shadow_never_delays_the_client() {
+    let primary = spawn_local().await;
+    // A shadow that accepts connections and never says a word.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let silent_addr = silent.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = silent.accept().await {
+            held.push(stream);
+        }
+    });
+
+    let mut config = ShadowConfig::new(
+        "127.0.0.1:0".parse().expect("bind address"),
+        primary.addr.to_string(),
+        silent_addr.to_string(),
+    );
+    config.shadow_timeout = Duration::from_secs(3);
+    let proxy = shadow::spawn(config).await.expect("proxy binds");
+
+    // A client deadline well inside the shadow's timeout.
+    let mut client = firestore_at(proxy.addr).await;
+    for id in ["alice", "bob"] {
+        let mut request = tonic::Request::new(create("users", id, id));
+        request.set_timeout(Duration::from_millis(500));
+        client
+            .create_document(request)
+            .await
+            .expect("the primary's answer, without waiting for the shadow");
+    }
+
+    // The shadow's copy carries the client's deadline too, so either that or
+    // the proxy's own timeout ends it; both count against the shadow.
+    proxy.settled().await;
+    let divergences = proxy.report.divergences();
+    assert_eq!(divergences.len(), 2, "{divergences:#?}");
+    for divergence in &divergences {
+        assert!(
+            ["Cancelled", "DeadlineExceeded"]
+                .iter()
+                .any(|code| divergence.shadow.starts_with(code)),
+            "{:?}",
+            divergence.shadow
+        );
+    }
+
+    proxy.shutdown().await.expect("proxy shuts down");
+    primary.shutdown().await.expect("primary shuts down");
+}
+
+#[tokio::test]
+async fn messages_over_tonics_default_limit_pass_through() {
+    let rig = Rig::start().await;
+    let mut client = rig.firestore().await.max_decoding_message_size(usize::MAX);
+
+    // Six documents of 900 KB each: every write is small, the listing is not.
+    let filler = "x".repeat(900 * 1024);
+    for n in 0..6 {
+        client
+            .create_document(create("big", &format!("d{n}"), &filler))
+            .await
+            .expect("create");
+    }
+    let listing = client
+        .list_documents(ListDocumentsRequest {
+            parent: ROOT.to_string(),
+            collection_id: "big".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("a listing over 4 MiB reaches the client")
+        .into_inner();
+
+    assert_eq!(listing.documents.len(), 6);
+    rig.assert_no_divergence().await;
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_stops_http1_relays() {
+    let rig = Rig::start().await;
+
+    // An unfinished request keeps the relay open, waiting on the primary.
+    let mut stream = tokio::net::TcpStream::connect(rig.proxy.addr)
+        .await
+        .expect("connect");
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n")
+        .await
+        .expect("send");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let Rig {
+        primary,
+        shadow,
+        proxy,
+    } = rig;
+    proxy.shutdown().await.expect("proxy shuts down");
+
+    let mut rest = Vec::new();
+    let closed = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut rest))
+        .await
+        .expect("the relay is closed by shutdown");
+    assert!(closed.is_ok_and(|read| read == 0), "{rest:?}");
+
+    primary.shutdown().await.expect("primary shuts down");
+    shadow.shutdown().await.expect("shadow shuts down");
+}
+
+/// Relay to `upstream`, holding back every chunk the client sends by `delay`:
+/// a shadow that is correct but slow.
+async fn delayed(upstream: std::net::SocketAddr, delay: Duration) -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let server = tokio::net::TcpStream::connect(upstream)
+                .await
+                .expect("connect upstream");
+            let (mut client_read, mut client_write) = client.into_split();
+            let (mut server_read, mut server_write) = server.into_split();
+            tokio::spawn(async move {
+                let mut buffer = vec![0; 64 * 1024];
+                while let Ok(read @ 1..) = client_read.read(&mut buffer).await {
+                    tokio::time::sleep(delay).await;
+                    if server_write.write_all(&buffer[..read]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut server_read, &mut client_write).await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn a_slow_shadow_still_gets_each_call_after_the_ones_it_depends_on() {
+    let primary = spawn_local().await;
+    let shadow_server = spawn_local().await;
+    let proxy = shadow::spawn(ShadowConfig::new(
+        "127.0.0.1:0".parse().expect("bind address"),
+        primary.addr.to_string(),
+        delayed(shadow_server.addr, Duration::from_millis(100))
+            .await
+            .to_string(),
+    ))
+    .await
+    .expect("proxy binds");
+    let mut client = firestore_at(proxy.addr).await;
+
+    // The client sends the primary's transaction id back before the shadow has
+    // even answered the begin. The shadow's copy has to wait for that answer
+    // to know which id of its own to use.
+    let transaction = client
+        .begin_transaction(BeginTransactionRequest {
+            database: DATABASE.to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("begin")
+        .into_inner()
+        .transaction;
+    client
+        .commit(CommitRequest {
+            database: DATABASE.to_string(),
+            transaction,
+            writes: vec![Write {
+                operation: Some(Operation::Update(Document {
+                    name: format!("{ROOT}/users/bob"),
+                    fields: HashMap::from([("name".to_string(), string_value("Bob"))]),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .await
+        .expect("commit");
+    // And reads what it wrote before the shadow has applied the write.
+    client
+        .get_document(GetDocumentRequest {
+            name: format!("{ROOT}/users/bob"),
+            ..Default::default()
+        })
+        .await
+        .expect("get");
+
+    proxy.settled().await;
+    let divergences = proxy.report.divergences();
+    assert!(divergences.is_empty(), "{divergences:#?}");
+    assert_eq!(proxy.report.summary().matched, 3);
+
+    proxy.shutdown().await.expect("proxy shuts down");
+    primary.shutdown().await.expect("primary shuts down");
+    shadow_server.shutdown().await.expect("shadow shuts down");
 }
