@@ -292,6 +292,12 @@ LOCAL DEVELOPMENT ONLY: the proxy checks no credential of its own, so anything t
         #[arg(long, value_name = "PROJECT")]
         primary_quota_project: Option<String>,
 
+        /// Bind a non-loopback --host even with --primary-token-command, which
+        /// lets anything that reaches the port act on the primary as the
+        /// token's principal
+        #[arg(long)]
+        allow_non_loopback: bool,
+
         /// Append every divergence to this file, one JSON object per line
         #[arg(long, value_name = "FILE")]
         report: Option<PathBuf>,
@@ -502,6 +508,7 @@ async fn main() -> Result<()> {
             shadow: shadow_backend,
             primary_token_command,
             primary_quota_project,
+            allow_non_loopback,
             report,
             shadow_timeout_ms,
         } => {
@@ -512,6 +519,7 @@ async fn main() -> Result<()> {
             let mut config = shadow::ShadowConfig::new(addr, primary, shadow_backend);
             config.primary_token_command = primary_token_command;
             config.primary_quota_project = primary_quota_project;
+            config.allow_non_loopback = allow_non_loopback;
             config.report_path = report;
             config.shadow_timeout = std::time::Duration::from_millis(shadow_timeout_ms);
 

@@ -668,3 +668,31 @@ async fn a_failing_token_command_fails_the_call_before_either_side_sees_it() {
 
     proxy.shutdown().await.expect("proxy shuts down");
 }
+
+#[tokio::test]
+async fn a_token_command_refuses_a_non_loopback_bind_unless_allowed() {
+    let wildcard = |allow_non_loopback| {
+        let mut config = ShadowConfig::new(
+            "0.0.0.0:0".parse().expect("bind address"),
+            "127.0.0.1:1",
+            "127.0.0.1:1",
+        );
+        config.primary_token_command = Some("echo real-token".to_string());
+        config.allow_non_loopback = allow_non_loopback;
+        config
+    };
+
+    let error = shadow::spawn(wildcard(false))
+        .await
+        .err()
+        .expect("a token on a wildcard bind is refused");
+    assert!(
+        error.to_string().contains("--allow-non-loopback"),
+        "{error:#}"
+    );
+
+    let proxy = shadow::spawn(wildcard(true))
+        .await
+        .expect("the override binds");
+    proxy.shutdown().await.expect("proxy shuts down");
+}

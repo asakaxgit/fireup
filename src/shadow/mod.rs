@@ -127,7 +127,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_stream::Stream;
 use tonic::metadata::MetadataMap;
@@ -174,6 +174,10 @@ pub struct ShadowConfig {
     pub primary_token_command: Option<String>,
     /// Sent to the primary as `x-goog-user-project`.
     pub primary_quota_project: Option<String>,
+    /// Bind a non-loopback `addr` even with a token command. Without this,
+    /// [`spawn`] refuses: anyone who can reach the port would act on the
+    /// primary as the token's principal.
+    pub allow_non_loopback: bool,
     /// Append each divergence to this JSON Lines file as it happens.
     pub report_path: Option<PathBuf>,
     /// How long the shadow may take to answer one call before it counts as
@@ -189,6 +193,7 @@ impl ShadowConfig {
             shadow: shadow.into(),
             primary_token_command: None,
             primary_quota_project: None,
+            allow_non_loopback: false,
             report_path: None,
             shadow_timeout: DEFAULT_SHADOW_TIMEOUT,
         }
@@ -437,6 +442,18 @@ pub struct Page<T> {
 /// Binding happens before returning so a caller (or a test) knows the port is
 /// live and can connect without polling.
 pub async fn spawn(config: ShadowConfig) -> Result<RunningShadow> {
+    if config.primary_token_command.is_some()
+        && !config.addr.ip().is_loopback()
+        && !config.allow_non_loopback
+    {
+        bail!(
+            "refusing to bind {} with --primary-token-command: the proxy checks no credential, \
+             so anything that can reach a non-loopback port acts on the primary as the token's \
+             principal. Bind loopback, or pass --allow-non-loopback",
+            config.addr
+        );
+    }
+
     let report = Arc::new(match &config.report_path {
         Some(path) => Report::appending_to(path)?,
         None => Report::in_memory(),

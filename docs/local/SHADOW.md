@@ -46,6 +46,7 @@ through the proxy.
 | `--primary-token-command CMD` | none | Shell command that prints an OAuth access token. The primary's `authorization` becomes `Bearer <token>` |
 | `--primary-quota-project ID` | none | Sent to the primary as `x-goog-user-project` |
 | `--host`, `--port` | `127.0.0.1`, `4590` | Where the proxy listens. Keep it on loopback: the proxy checks no credential, so anything that can reach the port can read and write both backends |
+| `--allow-non-loopback` | off | Bind a non-loopback `--host` even with `--primary-token-command`. Without it, that combination is refused |
 | `--report FILE` | none | Append every divergence to this file as JSON Lines |
 | `--shadow-timeout-ms` | `30000` | How long the shadow may take on one call before the call counts as diverging |
 
@@ -106,9 +107,20 @@ export GOOGLE_CLOUD_PROJECT=my-project   # the SDK's project id must be the real
   the matching proxy.
 - **HTTP/1.1 is not relayed** to a TLS primary. Such connections are closed.
 
-The proxy reads and writes the production database with the token's
-permissions, and everything the application does reaches it. Use a project
-made for testing, or a token whose principal can only touch test data.
+The proxy reads and writes production with the token's permissions, and
+everything the application does reaches it. **The token's principal limits
+the damage, not the project.** The client names the project in every request
+path, so `GOOGLE_CLOUD_PROJECT` and `--primary-quota-project` choose nothing
+the token cannot already reach. Use a service account that holds
+`roles/datastore.user` on the test project and nothing else, and print its
+token, for example with
+`gcloud auth print-access-token --impersonate-service-account=SA_EMAIL`. Do
+not use your own `gcloud auth login` token: it reaches every project you can.
+
+Loopback is not a boundary between users. Every local user and process on the
+host can connect to `127.0.0.1` and act as the token's principal, so run the
+proxy on a machine only you use. With a token command, `fireup shadow`
+refuses a non-loopback `--host` unless `--allow-non-loopback` is passed.
 
 Start the shadow from the same data. `gcloud firestore export` and then
 `fireup local seed` gives `fireup local` the production documents.
@@ -198,8 +210,9 @@ one at a time.
 the proxy. It covers agreement and mirroring, a planted divergence (the client
 still gets the primary), Firestore and Datastore transactions, page-token and
 cursor paging, a shadow that is down, error-code comparison, HTTP/1.1 relay,
-the report file, and that the token command's token reaches the primary and
-never the shadow. Unit tests for the views and the pairing live next to the code
+the report file, that the token command's token reaches the primary and never
+the shadow, and that a token command refuses a non-loopback bind unless
+`--allow-non-loopback` is passed. Unit tests for the views and the pairing live next to the code
 in `src/shadow/`.
 
 The official SDK smoke tests have also been run through the proxy against two
