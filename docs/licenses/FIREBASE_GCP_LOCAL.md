@@ -1022,6 +1022,32 @@ decompiled or unpacked.
 | Independent-implementation blurb preserved where relevant | Yes — unchanged on `src/local/datastore.rs` |
 | No production key material | n/a — nothing added |
 
+### #173 — `fireup shadow` against production Firestore
+
+`fireup shadow` forwards SDK calls to a primary backend and compares its
+answers with Fireup's. The primary can be production Firestore
+(`https://firestore.googleapis.com`), called as an ordinary client over its
+public gRPC API with the already-vendored `firestore.proto` stubs. The proxy
+uses a token the user's own command prints (for example
+`gcloud auth print-access-token`). Fireup ships no credential and stores none.
+The token is sent to the primary only, never to the shadow, and is not written
+to the report.
+
+The TLS stack this needs (tonic's `tls-ring` and `tls-native-roots` features:
+`rustls`, `ring`, `rustls-native-certs`) is general-purpose open-source code,
+not Google code. Its licences are recorded in
+`docs/licenses/CARGO_LICENSE_AUDIT.md`, which adds `ISC` for `ring`,
+`rustls-webpki` and `untrusted`.
+
+| Checklist item | #173 |
+|---|---|
+| No RE of proprietary binaries | Yes — production is called as a client over its public API; nothing inspected |
+| New deps/protos logged in this ledger | Yes — no Google dependency or proto added; the non-Google TLS crates are noted above and in the cargo licence audit |
+| For a REST/JSON surface: public sources named | n/a (gRPC, vendored protos) |
+| Undocumented behaviours deferred / listed unsupported | Yes — `Listen`/`Write` unshadowed and HTTP/1.1 not relayed to a TLS primary, stated in `docs/local/SHADOW.md` |
+| Independent-implementation blurb preserved where relevant | Yes — unchanged |
+| No production key material | Yes — tokens come from the user's command at run time; none committed, and none given to CI |
+
 ## Compliance checklist, per phase
 
 The PR checklist in `.cursor/rules/firebase-gcp-compliance.mdc`, answered as each

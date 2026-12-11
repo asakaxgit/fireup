@@ -147,6 +147,7 @@ jobs:
           cargo test --locked --test local_firestore_listen_tests
           cargo test --locked --test local_datastore_tests
           cargo test --locked --test local_auth_tests
+          cargo test --locked --test shadow_proxy_tests
 
       - name: Export parsing and the library/CLI surface
         run: |

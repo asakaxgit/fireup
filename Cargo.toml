@@ -51,7 +51,10 @@ prost-types = "0.13"
 # `tonic-prost` / `tonic-prost-build` crates, which is a larger change than this
 # one needs. 0.13 is what pulls hyper 1.x and h2 >= 0.4.16, which is the point
 # (see PR #81 / RUSTSEC-2026-0258).
-tonic = "0.13"
+#
+# TLS (rustls on `ring`, the system's root certificates) is for `fireup shadow`,
+# whose primary can be production Firestore (PR #173).
+tonic = { version = "0.13", features = ["tls-ring", "tls-native-roots"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 
 # Async trait methods for the `Store` trait. Already in the tree via tonic;

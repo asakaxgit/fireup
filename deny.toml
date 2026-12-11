@@ -241,6 +241,9 @@ allow = [
   "Apache-2.0 WITH LLVM-exception",
   "BSD-3-Clause", # `matchit` is "BSD-3-Clause AND MIT" — both halves required.
   "BSL-1.0",
+  # `ring` ("Apache-2.0 AND ISC"), `rustls-webpki` and `untrusted`: the TLS
+  # stack `fireup shadow` needs to reach production Firestore.
+  "ISC",
   "MIT",
   "Unicode-3.0",
   "Unlicense",
