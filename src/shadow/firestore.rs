@@ -6,7 +6,9 @@ use tokio_stream::StreamExt;
 use tonic::transport::Channel;
 use tonic::{Request, Response, Status, Streaming};
 
-use super::{as_is, first_present, nothing_to_learn, present, BoxStream, Mirror, Page};
+use super::{
+    as_is, first_present, nothing_to_learn, present, BoxStream, Mirror, Page, MAX_MESSAGE_SIZE,
+};
 use crate::protos::google::firestore::v1::firestore_client::FirestoreClient;
 use crate::protos::google::firestore::v1::firestore_server::Firestore;
 use crate::protos::google::firestore::v1::{
@@ -41,12 +43,18 @@ impl FirestoreShadow {
     }
 
     fn primary(&self) -> FirestoreClient<Channel> {
-        FirestoreClient::new(self.mirror.primary.clone())
+        client(self.mirror.primary.clone())
     }
 
     fn shadow(&self) -> FirestoreClient<Channel> {
-        FirestoreClient::new(self.mirror.shadow.clone())
+        client(self.mirror.shadow.clone())
     }
+}
+
+fn client(channel: Channel) -> FirestoreClient<Channel> {
+    FirestoreClient::new(channel)
+        .max_decoding_message_size(MAX_MESSAGE_SIZE)
+        .max_encoding_message_size(MAX_MESSAGE_SIZE)
 }
 
 // ---------------------------------------------------------------------------
@@ -233,14 +241,36 @@ fn learn_aggregation(
 // ---------------------------------------------------------------------------
 // Views: what of each answer is compared.
 
+/// A value that compares equal to itself. NaN does not, so a NaN double,
+/// however deeply nested, becomes a value with no type, which no backend sends.
+fn comparable(value: &Value) -> Value {
+    let mut value = value.clone();
+    without_nan(&mut value);
+    value
+}
+
+fn without_nan(value: &mut Value) {
+    if matches!(value.value_type, Some(ValueType::DoubleValue(double)) if double.is_nan()) {
+        value.value_type = None;
+        return;
+    }
+    match &mut value.value_type {
+        Some(ValueType::ArrayValue(array)) => array.values.iter_mut().for_each(without_nan),
+        Some(ValueType::MapValue(map)) => map.fields.values_mut().for_each(without_nan),
+        _ => {}
+    }
+}
+
 /// A document without its create and update times, which each backend stamps
 /// from its own clock.
 fn document(document: &Document) -> Document {
-    Document {
+    let mut document = Document {
         create_time: None,
         update_time: None,
         ..document.clone()
-    }
+    };
+    document.fields.values_mut().for_each(without_nan);
+    document
 }
 
 /// A write result without its update time, and with every timestamp a
@@ -255,7 +285,7 @@ fn write_result(result: &WriteResult) -> WriteResult {
                 Some(ValueType::TimestampValue(_)) => Value {
                     value_type: Some(ValueType::TimestampValue(Default::default())),
                 },
-                _ => value.clone(),
+                _ => comparable(value),
             })
             .collect(),
     }
@@ -272,7 +302,14 @@ fn documents_page(response: &ListDocumentsResponse) -> Page<Document> {
 
 fn partitions_page(response: &PartitionQueryResponse) -> Page<Cursor> {
     Page {
-        items: response.partitions.clone(),
+        items: response
+            .partitions
+            .iter()
+            .map(|cursor| Cursor {
+                values: cursor.values.iter().map(comparable).collect(),
+                before: cursor.before,
+            })
+            .collect(),
         more_pages: !response.next_page_token.is_empty(),
     }
 }
@@ -381,7 +418,14 @@ pub struct AggregationView {
 fn aggregated(responses: &[RunAggregationQueryResponse]) -> AggregationView {
     AggregationView {
         transaction: responses.iter().any(|r| present(&r.transaction)),
-        results: responses.iter().filter_map(|r| r.result.clone()).collect(),
+        results: responses
+            .iter()
+            .filter_map(|r| r.result.clone())
+            .map(|mut result| {
+                result.aggregate_fields.values_mut().for_each(without_nan);
+                result
+            })
+            .collect(),
     }
 }
 
@@ -556,7 +600,9 @@ impl Firestore for FirestoreShadow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protos::google::firestore::v1::{ArrayValue, MapValue};
     use prost_types::Timestamp;
+    use std::collections::HashMap;
 
     fn timestamp(seconds: i64) -> Option<Timestamp> {
         Some(Timestamp { seconds, nanos: 0 })
@@ -614,6 +660,34 @@ mod tests {
         };
         assert_eq!(began(&with(b"a")), began(&with(b"b")));
         assert_ne!(began(&with(b"a")), began(&with(b"")));
+    }
+
+    #[test]
+    fn nan_compares_equal_to_nan_at_any_depth() {
+        let double = |d| Value {
+            value_type: Some(ValueType::DoubleValue(d)),
+        };
+        let with = |d| Document {
+            fields: HashMap::from([(
+                "m".to_string(),
+                Value {
+                    value_type: Some(ValueType::MapValue(MapValue {
+                        fields: HashMap::from([(
+                            "a".to_string(),
+                            Value {
+                                value_type: Some(ValueType::ArrayValue(ArrayValue {
+                                    values: vec![double(d)],
+                                })),
+                            },
+                        )]),
+                    })),
+                },
+            )]),
+            ..Default::default()
+        };
+        assert_eq!(document(&with(f64::NAN)), document(&with(f64::NAN)));
+        assert_ne!(document(&with(f64::NAN)), document(&with(1.0)));
+        assert_ne!(document(&with(f64::NAN)), document(&with(f64::INFINITY)));
     }
 
     #[test]

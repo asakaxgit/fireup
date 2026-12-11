@@ -5,9 +5,10 @@ use std::sync::Arc;
 use tonic::transport::Channel;
 use tonic::{Request, Response, Status};
 
-use super::{as_is, nothing_to_learn, present, Mirror};
+use super::{as_is, nothing_to_learn, present, Mirror, MAX_MESSAGE_SIZE};
 use crate::protos::google::datastore::v1::datastore_client::DatastoreClient;
 use crate::protos::google::datastore::v1::datastore_server::Datastore;
+use crate::protos::google::datastore::v1::value::ValueType;
 use crate::protos::google::datastore::v1::{
     aggregation_query, commit_request, key::path_element::IdType, read_options,
     run_aggregation_query_request, run_query_request, transaction_options, AggregationResult,
@@ -36,12 +37,18 @@ impl DatastoreShadow {
     }
 
     fn primary(&self) -> DatastoreClient<Channel> {
-        DatastoreClient::new(self.mirror.primary.clone())
+        client(self.mirror.primary.clone())
     }
 
     fn shadow(&self) -> DatastoreClient<Channel> {
-        DatastoreClient::new(self.mirror.shadow.clone())
+        client(self.mirror.shadow.clone())
     }
+}
+
+fn client(channel: Channel) -> DatastoreClient<Channel> {
+    DatastoreClient::new(channel)
+        .max_decoding_message_size(MAX_MESSAGE_SIZE)
+        .max_encoding_message_size(MAX_MESSAGE_SIZE)
 }
 
 // ---------------------------------------------------------------------------
@@ -183,15 +190,41 @@ fn learn_begin(
 // ---------------------------------------------------------------------------
 // Views.
 
-/// A key with its auto-allocated ids zeroed: each backend allocates its own.
-fn without_allocated_ids(key: &Key) -> Key {
+/// A key with its last id zeroed: that is the one each backend allocates for
+/// an incomplete key. The ids of its ancestors came from the request, so they
+/// are compared.
+fn without_allocated_id(key: &Key) -> Key {
     let mut key = key.clone();
-    for element in &mut key.path {
-        if let Some(IdType::Id(id)) = &mut element.id_type {
-            *id = 0;
-        }
+    if let Some(IdType::Id(id)) = key
+        .path
+        .last_mut()
+        .and_then(|element| element.id_type.as_mut())
+    {
+        *id = 0;
     }
     key
+}
+
+/// A value that compares equal to itself. NaN does not, so a NaN double,
+/// however deeply nested, becomes a value with no type, which no backend sends.
+fn comparable(value: &Value) -> Value {
+    let mut value = value.clone();
+    without_nan(&mut value);
+    value
+}
+
+fn without_nan(value: &mut Value) {
+    if matches!(value.value_type, Some(ValueType::DoubleValue(double)) if double.is_nan()) {
+        value.value_type = None;
+        return;
+    }
+    match &mut value.value_type {
+        Some(ValueType::ArrayValue(array)) => array.values.iter_mut().for_each(without_nan),
+        Some(ValueType::EntityValue(entity)) => {
+            entity.properties.values_mut().for_each(without_nan)
+        }
+        _ => {}
+    }
 }
 
 /// Keys and entities have no order of their own; sort by their rendering so a
@@ -204,7 +237,9 @@ fn sorted_by_debug<T: std::fmt::Debug>(mut items: Vec<T>) -> Vec<T> {
 /// The entity of a result, without its version, times, and cursor: those are
 /// each backend's own.
 fn entity(result: &EntityResult) -> Option<Entity> {
-    result.entity.clone()
+    let mut entity = result.entity.clone()?;
+    entity.properties.values_mut().for_each(without_nan);
+    Some(entity)
 }
 
 #[derive(Debug, PartialEq)]
@@ -231,7 +266,10 @@ pub struct QueryView {
     pub transaction: bool,
     pub entity_result_type: i32,
     pub entities: Vec<Option<Entity>>,
+    /// Whether each result came with a cursor a client can resume from.
+    pub entity_cursors: Vec<bool>,
     pub skipped_results: i32,
+    pub skipped_cursor: bool,
     pub more_results: i32,
     pub end_cursor: bool,
 }
@@ -242,6 +280,7 @@ fn queried(response: &RunQueryResponse) -> QueryView {
         entity_result_type,
         entity_results,
         skipped_results,
+        skipped_cursor,
         more_results,
         end_cursor,
         ..
@@ -250,7 +289,12 @@ fn queried(response: &RunQueryResponse) -> QueryView {
         transaction: present(&response.transaction),
         entity_result_type,
         entities: entity_results.iter().map(entity).collect(),
+        entity_cursors: entity_results
+            .iter()
+            .map(|result| present(&result.cursor))
+            .collect(),
         skipped_results,
+        skipped_cursor: present(&skipped_cursor),
         more_results,
         end_cursor: present(&end_cursor),
     }
@@ -267,7 +311,17 @@ fn aggregated(response: &RunAggregationQueryResponse) -> AggregationView {
     let batch = response.batch.clone().unwrap_or_default();
     AggregationView {
         transaction: present(&response.transaction),
-        results: batch.aggregation_results,
+        results: batch
+            .aggregation_results
+            .into_iter()
+            .map(|mut result| {
+                result
+                    .aggregate_properties
+                    .values_mut()
+                    .for_each(without_nan);
+                result
+            })
+            .collect(),
         more_results: batch.more_results,
     }
 }
@@ -280,9 +334,8 @@ fn began(response: &BeginTransactionResponse) -> bool {
 /// id was allocated, and a server timestamp a transform produced is each
 /// backend's own clock.
 fn mutation_result(result: &MutationResult) -> MutationResult {
-    use crate::protos::google::datastore::v1::value::ValueType;
     MutationResult {
-        key: result.key.as_ref().map(without_allocated_ids),
+        key: result.key.as_ref().map(without_allocated_id),
         version: 0,
         create_time: None,
         update_time: None,
@@ -295,7 +348,7 @@ fn mutation_result(result: &MutationResult) -> MutationResult {
                     value_type: Some(ValueType::TimestampValue(Default::default())),
                     ..value.clone()
                 },
-                _ => value.clone(),
+                _ => comparable(value),
             })
             .collect(),
     }
@@ -312,7 +365,7 @@ fn committed(response: &CommitResponse) -> Vec<MutationResult> {
 }
 
 fn allocated(response: &AllocateIdsResponse) -> Vec<Key> {
-    response.keys.iter().map(without_allocated_ids).collect()
+    response.keys.iter().map(without_allocated_id).collect()
 }
 
 fn nothing<T>(_: &T) {}
@@ -390,6 +443,7 @@ impl Datastore for DatastoreShadow {
 mod tests {
     use super::*;
     use crate::protos::google::datastore::v1::key::PathElement;
+    use std::collections::HashMap;
 
     fn key(kind: &str, id: IdType) -> Key {
         Key {
@@ -412,9 +466,80 @@ mod tests {
     #[test]
     fn names_are_not_blanked_with_ids() {
         assert_ne!(
-            without_allocated_ids(&key("Task", IdType::Name("a".into()))),
-            without_allocated_ids(&key("Task", IdType::Name("b".into())))
+            without_allocated_id(&key("Task", IdType::Name("a".into()))),
+            without_allocated_id(&key("Task", IdType::Name("b".into())))
         );
+    }
+
+    #[test]
+    fn only_the_leaf_id_is_blanked_so_a_wrong_parent_still_diverges() {
+        let child = |parent, id| Key {
+            partition_id: None,
+            path: vec![
+                PathElement {
+                    kind: "Parent".into(),
+                    id_type: Some(IdType::Id(parent)),
+                },
+                PathElement {
+                    kind: "Child".into(),
+                    id_type: Some(IdType::Id(id)),
+                },
+            ],
+        };
+        assert_eq!(
+            without_allocated_id(&child(1, 100)),
+            without_allocated_id(&child(1, 200))
+        );
+        assert_ne!(
+            without_allocated_id(&child(1, 100)),
+            without_allocated_id(&child(2, 200))
+        );
+    }
+
+    #[test]
+    fn a_missing_entity_or_skipped_cursor_diverges() {
+        let batch = |cursor: &[u8], skipped_cursor: &[u8]| RunQueryResponse {
+            batch: Some(QueryResultBatch {
+                entity_results: vec![EntityResult {
+                    cursor: cursor.to_vec(),
+                    ..Default::default()
+                }],
+                skipped_cursor: skipped_cursor.to_vec(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(queried(&batch(b"a", b"s")), queried(&batch(b"b", b"t")));
+        assert_ne!(queried(&batch(b"a", b"s")), queried(&batch(b"", b"s")));
+        assert_ne!(queried(&batch(b"a", b"s")), queried(&batch(b"a", b"")));
+    }
+
+    #[test]
+    fn nan_compares_equal_to_nan_inside_entities() {
+        let with = |d| EntityResult {
+            entity: Some(Entity {
+                properties: HashMap::from([(
+                    "e".to_string(),
+                    Value {
+                        value_type: Some(ValueType::EntityValue(Entity {
+                            properties: HashMap::from([(
+                                "d".to_string(),
+                                Value {
+                                    value_type: Some(ValueType::DoubleValue(d)),
+                                    ..Default::default()
+                                },
+                            )]),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    },
+                )]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(entity(&with(f64::NAN)), entity(&with(f64::NAN)));
+        assert_ne!(entity(&with(f64::NAN)), entity(&with(0.0)));
     }
 
     #[test]

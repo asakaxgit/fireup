@@ -23,10 +23,12 @@
 //!   functions in [`firestore`] and [`datastore`].
 //! * **Errors are compared by status code only.** Status messages are free text.
 //!
-//! Each call waits for both sides before it answers, so calls the client makes
-//! one after another reach the shadow in that same order. A shadow that does
-//! not answer within the configured timeout is reported as diverging, and the
-//! client still gets the primary's response.
+//! The client gets its answer as soon as the primary gives it; the shadow's
+//! copy of the call runs in the background, so a slow shadow never delays the
+//! client. Background calls keep the client's order where it has one: each
+//! waits for every shadow call that was still running when its request arrived
+//! (see [`Backlog`]). A shadow that does not answer within the configured
+//! timeout is reported as diverging.
 //!
 //! What is not shadowed: the bidirectional `Listen` and `Write` streams are
 //! passed straight through to the primary and counted as unshadowed, and
@@ -43,73 +45,97 @@
 /// `rewrite` adapts the shadow's copy of the request (swapping in its own
 /// transaction ids and tokens), `learn` sees both raw answers so it can pair the
 /// opaque values they carry, and `view` is what gets compared. The client gets
-/// the primary's answer.
+/// the primary's answer as soon as there is one; the shadow's copy is rewritten,
+/// sent and compared in the background, after the shadow calls it may depend on.
 macro_rules! mirror_unary {
     ($proxy:expr, $rpc:ident, $method:expr, $request:expr,
      rewrite: $rewrite:expr, learn: $learn:expr, view: $view:expr $(,)?) => {{
         let proxy = $proxy;
         let (metadata, _, message) = $request.into_parts();
-        let mut shadowed = message.clone();
-        $rewrite(&*proxy.mirror, &mut shadowed);
+        let after = proxy.mirror.backlog.running();
 
         let to_primary = proxy.mirror.to_primary(&metadata, message.clone()).await?;
-        let (mut primary, mut shadow) = (proxy.primary(), proxy.shadow());
-        let (primary, shadow) = proxy
-            .mirror
-            .both(
-                primary.$rpc(to_primary),
-                shadow.$rpc($crate::shadow::outgoing(&metadata, shadowed)),
-            )
-            .await;
+        let mut primary = proxy.primary();
+        let answer = primary.$rpc(to_primary).await;
 
-        let (answer, shadowed) = (
-            primary.as_ref().map(tonic::Response::get_ref),
-            shadow.as_ref().map(tonic::Response::get_ref),
-        );
-        $learn(&*proxy.mirror, answer, shadowed);
-        proxy
-            .mirror
-            .compare($method, &message, answer, shadowed, $view);
-        primary
+        if let Some(ticket) = proxy.mirror.admit($method) {
+            let mirror = proxy.mirror.clone();
+            let mut shadow = proxy.shadow();
+            let primary = answer
+                .as_ref()
+                .map(|response| response.get_ref().clone())
+                .map_err(tonic::Status::clone);
+            tokio::spawn(async move {
+                let _ticket = ticket;
+                $crate::shadow::finished(after).await;
+                let mut shadowed = message.clone();
+                $rewrite(&*mirror, &mut shadowed);
+                let shadow = mirror
+                    .within_timeout(shadow.$rpc($crate::shadow::outgoing(&metadata, shadowed)))
+                    .await;
+
+                let (primary, shadow) = (
+                    primary.as_ref(),
+                    shadow.as_ref().map(tonic::Response::get_ref),
+                );
+                $learn(&*mirror, primary, shadow);
+                mirror.compare($method, &message, primary, shadow, $view);
+            });
+        }
+        answer
     }};
 }
 
-/// [`mirror_unary!`] for a server-streaming RPC. Both streams are read to the
-/// end, compared as a whole, and the primary's is then replayed to the client.
-/// `learn` sees every item each side sent, including those before an error.
+/// [`mirror_unary!`] for a server-streaming RPC. The primary's stream is read
+/// to the end and replayed to the client; in the background the shadow's is
+/// read too, and the two are compared as a whole. `learn` sees every item each
+/// side sent, including those before an error.
 macro_rules! mirror_streaming {
     ($proxy:expr, $rpc:ident, $method:expr, $request:expr,
      rewrite: $rewrite:expr, learn: $learn:expr, view: $view:expr $(,)?) => {{
         let proxy = $proxy;
         let (metadata, _, message) = $request.into_parts();
-        let mut shadowed = message.clone();
-        $rewrite(&*proxy.mirror, &mut shadowed);
+        let after = proxy.mirror.backlog.running();
 
         let to_primary = proxy.mirror.to_primary(&metadata, message.clone()).await?;
-        let (mut primary, mut shadow) = (proxy.primary(), proxy.shadow());
-        let (primary, shadow) = proxy
-            .mirror
-            .both(
-                $crate::shadow::collect(primary.$rpc(to_primary)),
-                $crate::shadow::collect(shadow.$rpc($crate::shadow::outgoing(&metadata, shadowed))),
-            )
-            .await;
+        let mut primary = proxy.primary();
+        let answer = $crate::shadow::collect(primary.$rpc(to_primary)).await;
 
-        $learn(
-            &*proxy.mirror,
-            primary.as_ref().map_or(&[][..], |c| c.items.as_slice()),
-            shadow.as_ref().map_or(&[][..], |c| c.items.as_slice()),
-        );
-        proxy.mirror.compare(
-            $method,
-            &message,
-            primary
+        if let Some(ticket) = proxy.mirror.admit($method) {
+            let mirror = proxy.mirror.clone();
+            let mut shadow = proxy.shadow();
+            let primary = answer
                 .as_ref()
-                .and_then($crate::shadow::Collected::outcome),
-            shadow.as_ref().and_then($crate::shadow::Collected::outcome),
-            $view,
-        );
-        $crate::shadow::replay(primary)
+                .map($crate::shadow::Collected::detached)
+                .map_err(tonic::Status::clone);
+            tokio::spawn(async move {
+                let _ticket = ticket;
+                $crate::shadow::finished(after).await;
+                let mut shadowed = message.clone();
+                $rewrite(&*mirror, &mut shadowed);
+                let shadow = mirror
+                    .within_timeout($crate::shadow::collect(
+                        shadow.$rpc($crate::shadow::outgoing(&metadata, shadowed)),
+                    ))
+                    .await;
+
+                $learn(
+                    &*mirror,
+                    primary.as_ref().map_or(&[][..], |c| c.items.as_slice()),
+                    shadow.as_ref().map_or(&[][..], |c| c.items.as_slice()),
+                );
+                mirror.compare(
+                    $method,
+                    &message,
+                    primary
+                        .as_ref()
+                        .and_then($crate::shadow::Collected::outcome),
+                    shadow.as_ref().and_then($crate::shadow::Collected::outcome),
+                    $view,
+                );
+            });
+        }
+        $crate::shadow::replay(answer)
     }};
 }
 
@@ -124,11 +150,13 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinSet;
 use tokio_stream::Stream;
 use tonic::metadata::MetadataMap;
 use tonic::transport::Channel;
@@ -158,6 +186,17 @@ const HOP_HEADERS: [&str; 2] = ["grpc-encoding", "grpc-accept-encoding"];
 
 /// How long [`RunningShadow::shutdown`] lets in-flight calls finish.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// How many shadow calls may be running in the background at once. Past this
+/// the shadow is too far behind to keep up, and further calls go to the primary
+/// only, counted as unshadowed, rather than queueing without bound.
+pub const SHADOW_BACKLOG: usize = 1_024;
+
+/// Largest message the proxy accepts or sends, in either direction. Tonic's
+/// 4 MiB default would refuse calls the backends accept, so this is set well
+/// above what the public APIs carry and leaves the real limits to the backends;
+/// it only bounds what the proxy buffers.
+pub const MAX_MESSAGE_SIZE: usize = 256 * 1024 * 1024;
 
 /// Where the proxy listens and what it sits in front of.
 #[derive(Debug, Clone)]
@@ -208,6 +247,8 @@ pub(crate) struct Mirror {
     primary_credentials: upstream::PrimaryCredentials,
     shadow_timeout: Duration,
     report: Arc<Report>,
+    /// Shadow calls still running after the client got the primary's answer.
+    backlog: Arc<Backlog>,
     /// Transaction ids, shared by both APIs because they address one store.
     transactions: Correspondence,
     /// List and partition page tokens.
@@ -229,26 +270,34 @@ impl Mirror {
         Ok(Request::from_parts(metadata, Extensions::new(), message))
     }
 
-    /// Run the primary and the shadow call side by side.
-    ///
-    /// The shadow is held to the configured timeout; the primary is not,
-    /// because its latency is the client's to judge.
-    async fn both<T>(
+    /// A place in the backlog for the shadow's copy of `method`, or `None`
+    /// when the backlog is full and the call goes unshadowed.
+    fn admit(&self, method: &'static str) -> Option<Ticket> {
+        let ticket = self.backlog.admit();
+        if ticket.is_none() {
+            warn!(
+                method,
+                "{SHADOW_BACKLOG} shadow calls are still running; not shadowing this one"
+            );
+            self.report.record_unshadowed(method);
+        }
+        ticket
+    }
+
+    /// Hold a shadow call to the configured timeout. The primary is not held to
+    /// one: its latency is the client's to judge.
+    async fn within_timeout<T>(
         &self,
-        primary: impl Future<Output = Result<T, Status>>,
         shadow: impl Future<Output = Result<T, Status>>,
-    ) -> (Result<T, Status>, Result<T, Status>) {
+    ) -> Result<T, Status> {
         let timeout = self.shadow_timeout;
-        let shadow = async move {
-            tokio::time::timeout(timeout, shadow)
-                .await
-                .unwrap_or_else(|_| {
-                    Err(Status::deadline_exceeded(format!(
-                        "the shadow did not answer within {timeout:?}"
-                    )))
-                })
-        };
-        tokio::join!(primary, shadow)
+        tokio::time::timeout(timeout, shadow)
+            .await
+            .unwrap_or_else(|_| {
+                Err(Status::deadline_exceeded(format!(
+                    "the shadow did not answer within {timeout:?}"
+                )))
+            })
     }
 
     /// Compare both answers through `view` and record the result.
@@ -305,6 +354,77 @@ fn outgoing<T>(metadata: &MetadataMap, message: T) -> Request<T> {
     Request::from_parts(forwarded(metadata), Extensions::new(), message)
 }
 
+/// The shadow calls that run after the client already has the primary's answer.
+///
+/// A client that got an answer may act on it: write what it read, or send back
+/// the transaction id or page token it was given. So each shadow call waits for
+/// every shadow call that was still running when its own request arrived, and
+/// only then rewrites its request, after the opaque values those calls returned
+/// have been paired. Calls that overlap at the client get no order between them,
+/// on the shadow as on the primary.
+pub(crate) struct Backlog {
+    /// One receiver per admitted call. Nothing is ever sent; the channel closes
+    /// when the call's [`Ticket`] drops.
+    running: Mutex<Vec<watch::Receiver<()>>>,
+    slots: Arc<Semaphore>,
+}
+
+/// A shadow call's place in the [`Backlog`], held until the call is compared.
+pub(crate) struct Ticket {
+    _slot: OwnedSemaphorePermit,
+    _done: watch::Sender<()>,
+}
+
+impl Backlog {
+    fn new(capacity: usize) -> Self {
+        Self {
+            running: Mutex::default(),
+            slots: Arc::new(Semaphore::new(capacity)),
+        }
+    }
+
+    /// The calls running now, for a call that has to come after them.
+    pub(crate) fn running(&self) -> Vec<watch::Receiver<()>> {
+        let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        running.retain(|done| done.has_changed().is_ok());
+        running.clone()
+    }
+
+    /// Register a call. It counts as running, and later calls wait for it,
+    /// from now on: before the client sees the primary's answer.
+    fn admit(&self) -> Option<Ticket> {
+        let slot = self.slots.clone().try_acquire_owned().ok()?;
+        let (done, receiver) = watch::channel(());
+        self.running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(receiver);
+        Some(Ticket {
+            _slot: slot,
+            _done: done,
+        })
+    }
+
+    /// Wait until no shadow call is running.
+    async fn settled(&self) {
+        loop {
+            let running = self.running();
+            if running.is_empty() {
+                return;
+            }
+            finished(running).await;
+        }
+    }
+}
+
+/// Wait for each of `calls` to finish.
+pub(crate) async fn finished(calls: Vec<watch::Receiver<()>>) {
+    for mut done in calls {
+        // Nothing is sent, so this returns once the sender is dropped.
+        let _ = done.changed().await;
+    }
+}
+
 /// A server-streaming answer, read to the end so it can be compared and then
 /// replayed to the client.
 pub(crate) struct Collected<T> {
@@ -321,6 +441,18 @@ impl<T> Collected<T> {
         match &self.error {
             Some(status) => Err(status),
             None => Ok(&self.items),
+        }
+    }
+}
+
+impl<T: Clone> Collected<T> {
+    /// A copy to compare in the background, without the response metadata
+    /// that only the client needs.
+    fn detached(&self) -> Self {
+        Self {
+            metadata: MetadataMap::new(),
+            items: self.items.clone(),
+            error: self.error.clone(),
         }
     }
 }
@@ -377,17 +509,25 @@ pub struct RunningShadow {
     pub addr: SocketAddr,
     /// Everything compared so far.
     pub report: Arc<Report>,
+    backlog: Arc<Backlog>,
     grpc: tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
     acceptor: tokio::task::JoinHandle<()>,
-    shutdown: tokio::sync::watch::Sender<bool>,
+    shutdown: watch::Sender<bool>,
 }
 
 impl RunningShadow {
+    /// Wait until every call made so far has been compared. A client's call
+    /// returns as soon as the primary answers, so the report can lag behind it.
+    pub async fn settled(&self) {
+        self.backlog.settled().await;
+    }
+
     /// Stop the proxy and wait for it to finish.
     pub async fn shutdown(self) -> Result<()> {
         // A send error means every receiver is already gone, i.e. the proxy
         // stopped on its own; nothing left to signal.
         let _ = self.shutdown.send(true);
+        // The acceptor stops its HTTP/1.1 relays before it returns.
         self.acceptor
             .await
             .context("shadow acceptor task panicked")?;
@@ -396,7 +536,7 @@ impl RunningShadow {
         // `Listen` only ends when the primary ends it. Give calls a moment to
         // finish, then stop regardless.
         let mut grpc = self.grpc;
-        match tokio::time::timeout(SHUTDOWN_GRACE, &mut grpc).await {
+        let stopped = match tokio::time::timeout(SHUTDOWN_GRACE, &mut grpc).await {
             Ok(finished) => finished
                 .context("shadow gRPC task panicked")?
                 .context("shadow proxy returned an error during shutdown"),
@@ -405,7 +545,17 @@ impl RunningShadow {
                 grpc.abort();
                 Ok(())
             }
+        };
+
+        // Let the shadow calls still running be compared, so the report covers
+        // what the client did.
+        if tokio::time::timeout(SHUTDOWN_GRACE, self.backlog.settled())
+            .await
+            .is_err()
+        {
+            debug!("shadow calls outlasted the shutdown grace period; leaving them uncompared");
         }
+        stopped
     }
 }
 
@@ -461,6 +611,7 @@ pub async fn spawn(config: ShadowConfig) -> Result<RunningShadow> {
 
     let primary = Upstream::parse(&config.primary).context("invalid --primary")?;
     let shadow = Upstream::parse(&config.shadow).context("invalid --shadow")?;
+    let backlog = Arc::new(Backlog::new(SHADOW_BACKLOG));
     let mirror = Arc::new(Mirror {
         primary: primary.channel().context("invalid --primary")?,
         shadow: shadow.channel().context("invalid --shadow")?,
@@ -470,6 +621,7 @@ pub async fn spawn(config: ShadowConfig) -> Result<RunningShadow> {
         )?,
         shadow_timeout: config.shadow_timeout,
         report: report.clone(),
+        backlog: backlog.clone(),
         transactions: Correspondence::default(),
         page_tokens: Correspondence::default(),
         cursors: Correspondence::default(),
@@ -486,8 +638,12 @@ pub async fn spawn(config: ShadowConfig) -> Result<RunningShadow> {
     let (grpc_tx, grpc_rx) = tokio::sync::mpsc::channel::<Result<TcpStream, std::io::Error>>(32);
 
     let grpc = {
-        let firestore = FirestoreServer::new(FirestoreShadow::new(mirror.clone()));
-        let datastore = DatastoreServer::new(DatastoreShadow::new(mirror));
+        let firestore = FirestoreServer::new(FirestoreShadow::new(mirror.clone()))
+            .max_decoding_message_size(MAX_MESSAGE_SIZE)
+            .max_encoding_message_size(MAX_MESSAGE_SIZE);
+        let datastore = DatastoreServer::new(DatastoreShadow::new(mirror))
+            .max_decoding_message_size(MAX_MESSAGE_SIZE)
+            .max_encoding_message_size(MAX_MESSAGE_SIZE);
         let mut shutdown_rx = shutdown_rx.clone();
         tokio::spawn(async move {
             tonic::transport::Server::builder()
@@ -507,22 +663,30 @@ pub async fn spawn(config: ShadowConfig) -> Result<RunningShadow> {
         let relay_to: Option<Arc<str>> = primary.relay_target().map(Arc::from);
         let mut shutdown_rx = shutdown_rx;
         tokio::spawn(async move {
+            // Kept so that shutdown can stop them: an HTTP/1.1 relay otherwise
+            // keeps forwarding to the primary for as long as the client keeps
+            // its connection open.
+            let mut connections = JoinSet::new();
             loop {
                 let accepted = tokio::select! {
                     accepted = listener.accept() => accepted,
+                    Some(_) = connections.join_next(), if !connections.is_empty() => continue,
                     _ = shutdown_rx.wait_for(|stopped| *stopped) => break,
                 };
                 match accepted {
                     Ok((stream, peer)) => {
                         let grpc_tx = grpc_tx.clone();
                         let relay_to = relay_to.clone();
-                        tokio::spawn(async move {
+                        connections.spawn(async move {
                             dispatch_connection(stream, peer, grpc_tx, relay_to.as_deref()).await;
                         });
                     }
                     Err(error) => warn!(%error, "failed to accept a connection"),
                 }
             }
+            // gRPC connections were handed to the server already; what is left
+            // is relays and connections not yet sorted.
+            connections.shutdown().await;
             debug!("shadow acceptor stopped");
         })
     };
@@ -530,6 +694,7 @@ pub async fn spawn(config: ShadowConfig) -> Result<RunningShadow> {
     Ok(RunningShadow {
         addr,
         report,
+        backlog,
         grpc,
         acceptor,
         shutdown,
@@ -602,12 +767,15 @@ pub async fn serve(config: ShadowConfig) -> Result<()> {
         .await
         .context("failed to listen for shutdown signal")?;
 
-    let summary = proxy.report.summary();
+    info!("shutting down fireup shadow");
+    let report = proxy.report.clone();
+    let stopped = proxy.shutdown().await;
+    let summary = report.summary();
     info!(
         matched = summary.matched,
         diverged = summary.diverged,
         unshadowed = summary.unshadowed,
-        "shutting down fireup shadow"
+        "fireup shadow stopped"
     );
-    proxy.shutdown().await
+    stopped
 }
