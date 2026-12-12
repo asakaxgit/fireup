@@ -1,7 +1,9 @@
 //! The `google.firestore.v1.Firestore` side of the shadow proxy.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use prost_types::Timestamp;
 use tokio_stream::StreamExt;
 use tonic::transport::Channel;
 use tonic::{Request, Response, Status, Streaming};
@@ -13,16 +15,17 @@ use crate::protos::google::firestore::v1::firestore_client::FirestoreClient;
 use crate::protos::google::firestore::v1::firestore_server::Firestore;
 use crate::protos::google::firestore::v1::{
     batch_get_documents_request, batch_get_documents_response, execute_pipeline_request,
-    get_document_request, list_documents_request, run_aggregation_query_request, run_query_request,
-    transaction_options, value::ValueType, AggregationResult, BatchGetDocumentsRequest,
-    BatchGetDocumentsResponse, BatchWriteRequest, BatchWriteResponse, BeginTransactionRequest,
-    BeginTransactionResponse, CommitRequest, CommitResponse, CreateDocumentRequest, Cursor,
-    DeleteDocumentRequest, Document, ExecutePipelineRequest, ExecutePipelineResponse,
-    GetDocumentRequest, ListCollectionIdsRequest, ListCollectionIdsResponse, ListDocumentsRequest,
-    ListDocumentsResponse, ListenRequest, ListenResponse, PartitionQueryRequest,
-    PartitionQueryResponse, RollbackRequest, RunAggregationQueryRequest,
-    RunAggregationQueryResponse, RunQueryRequest, RunQueryResponse, TransactionOptions,
-    UpdateDocumentRequest, Value, WriteRequest, WriteResponse, WriteResult,
+    get_document_request, list_documents_request, precondition, run_aggregation_query_request,
+    run_query_request, transaction_options, value::ValueType, write, AggregationResult,
+    BatchGetDocumentsRequest, BatchGetDocumentsResponse, BatchWriteRequest, BatchWriteResponse,
+    BeginTransactionRequest, BeginTransactionResponse, CommitRequest, CommitResponse,
+    CreateDocumentRequest, Cursor, DeleteDocumentRequest, Document, ExecutePipelineRequest,
+    ExecutePipelineResponse, GetDocumentRequest, ListCollectionIdsRequest,
+    ListCollectionIdsResponse, ListDocumentsRequest, ListDocumentsResponse, ListenRequest,
+    ListenResponse, PartitionQueryRequest, PartitionQueryResponse, Precondition, RollbackRequest,
+    RunAggregationQueryRequest, RunAggregationQueryResponse, RunQueryRequest, RunQueryResponse,
+    TransactionOptions, UpdateDocumentRequest, Value, Write, WriteRequest, WriteResponse,
+    WriteResult,
 };
 
 /// Fully qualified name of a Firestore RPC, as it appears in the report.
@@ -103,6 +106,58 @@ fn rewrite_begin(mirror: &Mirror, request: &mut BeginTransactionRequest) {
 
 fn rewrite_commit(mirror: &Mirror, request: &mut CommitRequest) {
     mirror.transactions.translate(&mut request.transaction);
+    request
+        .writes
+        .iter_mut()
+        .for_each(|write| rewrite_write(mirror, write));
+}
+
+fn rewrite_batch_write(mirror: &Mirror, request: &mut BatchWriteRequest) {
+    request
+        .writes
+        .iter_mut()
+        .for_each(|write| rewrite_write(mirror, write));
+}
+
+fn rewrite_write(mirror: &Mirror, write: &mut Write) {
+    let name = match &write.operation {
+        Some(write::Operation::Update(document)) => &document.name,
+        Some(write::Operation::Delete(name)) => name,
+        Some(write::Operation::Transform(transform)) => &transform.document,
+        None => return,
+    };
+    rewrite_precondition(mirror, name, &mut write.current_document);
+}
+
+fn rewrite_update(mirror: &Mirror, request: &mut UpdateDocumentRequest) {
+    if let Some(document) = &request.document {
+        rewrite_precondition(mirror, &document.name, &mut request.current_document);
+    }
+}
+
+fn rewrite_delete(mirror: &Mirror, request: &mut DeleteDocumentRequest) {
+    rewrite_precondition(mirror, &request.name, &mut request.current_document);
+}
+
+/// An update time the client copied from a primary answer, swapped for the
+/// shadow's own update time of that document.
+fn rewrite_precondition(mirror: &Mirror, name: &str, precondition: &mut Option<Precondition>) {
+    if let Some(Precondition {
+        condition_type: Some(precondition::ConditionType::UpdateTime(time)),
+    }) = precondition
+    {
+        mirror.update_times.translate_time(name, time);
+    }
+}
+
+/// A document created without an id gets the id the primary picked on the
+/// shadow too, so later calls naming it reach the same document on both sides.
+fn follow_create(request: &mut CreateDocumentRequest, primary: Result<&Document, &Status>) {
+    if let (true, Ok(created)) = (request.document_id.is_empty(), primary) {
+        if let Some((_, id)) = created.name.rsplit_once('/') {
+            request.document_id = id.to_string();
+        }
+    }
 }
 
 fn rewrite_rollback(mirror: &Mirror, request: &mut RollbackRequest) {
@@ -149,6 +204,7 @@ fn rewrite_collection_ids(mirror: &Mirror, request: &mut ListCollectionIdsReques
 
 fn learn_begin(
     mirror: &Mirror,
+    _: &BeginTransactionRequest,
     primary: Result<&BeginTransactionResponse, &Status>,
     shadow: Result<&BeginTransactionResponse, &Status>,
 ) {
@@ -161,6 +217,7 @@ fn learn_begin(
 
 fn learn_list(
     mirror: &Mirror,
+    _: &ListDocumentsRequest,
     primary: Result<&ListDocumentsResponse, &Status>,
     shadow: Result<&ListDocumentsResponse, &Status>,
 ) {
@@ -169,11 +226,112 @@ fn learn_list(
             primary.next_page_token.as_bytes(),
             shadow.next_page_token.as_bytes(),
         );
+        learn_update_times(mirror, &primary.documents, &shadow.documents);
+    }
+}
+
+/// A document either side answered with: its update time on each side.
+fn learn_document<R>(
+    mirror: &Mirror,
+    _: &R,
+    primary: Result<&Document, &Status>,
+    shadow: Result<&Document, &Status>,
+) {
+    if let (Ok(primary), Ok(shadow)) = (primary, shadow) {
+        learn_update_times(mirror, [primary], [shadow]);
+    }
+}
+
+/// Pair each document's update time on both sides, matched by name, so a
+/// precondition the client builds from the primary's can be rewritten.
+fn learn_update_times<'a>(
+    mirror: &Mirror,
+    primary: impl IntoIterator<Item = &'a Document>,
+    shadow: impl IntoIterator<Item = &'a Document>,
+) {
+    let shadow: HashMap<&str, &Timestamp> = shadow
+        .into_iter()
+        .filter_map(|document| Some((document.name.as_str(), document.update_time.as_ref()?)))
+        .collect();
+    for document in primary {
+        if let (Some(primary), Some(shadow)) =
+            (&document.update_time, shadow.get(document.name.as_str()))
+        {
+            mirror
+                .update_times
+                .learn_time(&document.name, primary, shadow);
+        }
+    }
+}
+
+fn learn_commit(
+    mirror: &Mirror,
+    request: &CommitRequest,
+    primary: Result<&CommitResponse, &Status>,
+    shadow: Result<&CommitResponse, &Status>,
+) {
+    if let (Ok(primary), Ok(shadow)) = (primary, shadow) {
+        learn_writes(
+            mirror,
+            &request.writes,
+            &primary.write_results,
+            &shadow.write_results,
+        );
+    }
+}
+
+fn learn_batch_write(
+    mirror: &Mirror,
+    request: &BatchWriteRequest,
+    primary: Result<&BatchWriteResponse, &Status>,
+    shadow: Result<&BatchWriteResponse, &Status>,
+) {
+    if let (Ok(primary), Ok(shadow)) = (primary, shadow) {
+        learn_writes(
+            mirror,
+            &request.writes,
+            &primary.write_results,
+            &shadow.write_results,
+        );
+    }
+}
+
+/// Each written document's update time, and each `serverTimestamp` a write
+/// stored, on both sides. Results line up with writes by position. A write
+/// that failed in a batch has no update time and pairs nothing.
+fn learn_writes(
+    mirror: &Mirror,
+    writes: &[Write],
+    primary: &[WriteResult],
+    shadow: &[WriteResult],
+) {
+    for ((write, primary), shadow) in writes.iter().zip(primary).zip(shadow) {
+        let name = match &write.operation {
+            Some(write::Operation::Update(document)) => &document.name,
+            Some(write::Operation::Transform(transform)) => &transform.document,
+            // A deleted document has no update time to build a precondition on.
+            Some(write::Operation::Delete(_)) | None => continue,
+        };
+        if let (Some(primary), Some(shadow)) = (&primary.update_time, &shadow.update_time) {
+            mirror.update_times.learn_time(name, primary, shadow);
+        }
+        let transformed = primary.transform_results.iter().zip(&shadow.transform_results);
+        for (primary, shadow) in transformed {
+            if let (
+                Some(ValueType::TimestampValue(primary)),
+                Some(ValueType::TimestampValue(shadow)),
+            ) = (&primary.value_type, &shadow.value_type)
+            {
+                // Looked up from the shadow's side when a read is compared.
+                mirror.server_times.learn_time(name, shadow, primary);
+            }
+        }
     }
 }
 
 fn learn_partition(
     mirror: &Mirror,
+    _: &PartitionQueryRequest,
     primary: Result<&PartitionQueryResponse, &Status>,
     shadow: Result<&PartitionQueryResponse, &Status>,
 ) {
@@ -187,6 +345,7 @@ fn learn_partition(
 
 fn learn_collection_ids(
     mirror: &Mirror,
+    _: &ListCollectionIdsRequest,
     primary: Result<&ListCollectionIdsResponse, &Status>,
     shadow: Result<&ListCollectionIdsResponse, &Status>,
 ) {
@@ -200,6 +359,7 @@ fn learn_collection_ids(
 
 fn learn_batch_get(
     mirror: &Mirror,
+    _: &BatchGetDocumentsRequest,
     primary: &[BatchGetDocumentsResponse],
     shadow: &[BatchGetDocumentsResponse],
 ) {
@@ -207,17 +367,38 @@ fn learn_batch_get(
         first_present(primary.iter().map(|r| r.transaction.as_slice())),
         first_present(shadow.iter().map(|r| r.transaction.as_slice())),
     );
+    learn_update_times(mirror, found(primary), found(shadow));
 }
 
-fn learn_query(mirror: &Mirror, primary: &[RunQueryResponse], shadow: &[RunQueryResponse]) {
+fn found(
+    responses: &[BatchGetDocumentsResponse],
+) -> impl Iterator<Item = &Document> {
+    responses.iter().filter_map(|response| match &response.result {
+        Some(batch_get_documents_response::Result::Found(document)) => Some(document),
+        _ => None,
+    })
+}
+
+fn learn_query(
+    mirror: &Mirror,
+    _: &RunQueryRequest,
+    primary: &[RunQueryResponse],
+    shadow: &[RunQueryResponse],
+) {
     mirror.transactions.learn(
         first_present(primary.iter().map(|r| r.transaction.as_slice())),
         first_present(shadow.iter().map(|r| r.transaction.as_slice())),
+    );
+    learn_update_times(
+        mirror,
+        primary.iter().filter_map(|r| r.document.as_ref()),
+        shadow.iter().filter_map(|r| r.document.as_ref()),
     );
 }
 
 fn learn_pipeline(
     mirror: &Mirror,
+    _: &ExecutePipelineRequest,
     primary: &[ExecutePipelineResponse],
     shadow: &[ExecutePipelineResponse],
 ) {
@@ -229,6 +410,7 @@ fn learn_pipeline(
 
 fn learn_aggregation(
     mirror: &Mirror,
+    _: &RunAggregationQueryRequest,
     primary: &[RunAggregationQueryResponse],
     shadow: &[RunAggregationQueryResponse],
 ) {
@@ -236,6 +418,51 @@ fn learn_aggregation(
         first_present(primary.iter().map(|r| r.transaction.as_slice())),
         first_present(shadow.iter().map(|r| r.transaction.as_slice())),
     );
+}
+
+// ---------------------------------------------------------------------------
+// Restoring: the shadow's own `serverTimestamp` values in its answer, swapped
+// for the primary's before the two are compared.
+
+fn restore_document(mirror: &Mirror, document: &mut Document) {
+    let Document { name, fields, .. } = document;
+    fields
+        .values_mut()
+        .for_each(|value| restore_value(mirror, name, value));
+}
+
+fn restore_value(mirror: &Mirror, name: &str, value: &mut Value) {
+    match &mut value.value_type {
+        Some(ValueType::TimestampValue(time)) => mirror.server_times.translate_time(name, time),
+        Some(ValueType::ArrayValue(array)) => array
+            .values
+            .iter_mut()
+            .for_each(|value| restore_value(mirror, name, value)),
+        Some(ValueType::MapValue(map)) => map
+            .fields
+            .values_mut()
+            .for_each(|value| restore_value(mirror, name, value)),
+        _ => {}
+    }
+}
+
+fn restore_list(mirror: &Mirror, response: &mut ListDocumentsResponse) {
+    response
+        .documents
+        .iter_mut()
+        .for_each(|document| restore_document(mirror, document));
+}
+
+fn restore_batch_get(mirror: &Mirror, response: &mut BatchGetDocumentsResponse) {
+    if let Some(batch_get_documents_response::Result::Found(document)) = &mut response.result {
+        restore_document(mirror, document);
+    }
+}
+
+fn restore_query(mirror: &Mirror, response: &mut RunQueryResponse) {
+    if let Some(document) = &mut response.document {
+        restore_document(mirror, document);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -438,7 +665,7 @@ impl Firestore for FirestoreShadow {
         request: Request<GetDocumentRequest>,
     ) -> Result<Response<Document>, Status> {
         mirror_unary!(self, get_document, rpc!("GetDocument"), request,
-            rewrite: rewrite_get, learn: nothing_to_learn, view: document)
+            rewrite: rewrite_get, learn: learn_document, restore: restore_document, view: document)
     }
 
     async fn list_documents(
@@ -446,7 +673,7 @@ impl Firestore for FirestoreShadow {
         request: Request<ListDocumentsRequest>,
     ) -> Result<Response<ListDocumentsResponse>, Status> {
         mirror_unary!(self, list_documents, rpc!("ListDocuments"), request,
-            rewrite: rewrite_list, learn: learn_list, view: documents_page)
+            rewrite: rewrite_list, learn: learn_list, restore: restore_list, view: documents_page)
     }
 
     async fn update_document(
@@ -454,7 +681,8 @@ impl Firestore for FirestoreShadow {
         request: Request<UpdateDocumentRequest>,
     ) -> Result<Response<Document>, Status> {
         mirror_unary!(self, update_document, rpc!("UpdateDocument"), request,
-            rewrite: as_is, learn: nothing_to_learn, view: document)
+            rewrite: rewrite_update, learn: learn_document, restore: restore_document,
+            view: document)
     }
 
     async fn delete_document(
@@ -462,7 +690,7 @@ impl Firestore for FirestoreShadow {
         request: Request<DeleteDocumentRequest>,
     ) -> Result<Response<()>, Status> {
         mirror_unary!(self, delete_document, rpc!("DeleteDocument"), request,
-            rewrite: as_is, learn: nothing_to_learn, view: nothing)
+            rewrite: rewrite_delete, learn: nothing_to_learn, view: nothing)
     }
 
     type BatchGetDocumentsStream = BoxStream<BatchGetDocumentsResponse>;
@@ -472,7 +700,8 @@ impl Firestore for FirestoreShadow {
         request: Request<BatchGetDocumentsRequest>,
     ) -> Result<Response<Self::BatchGetDocumentsStream>, Status> {
         mirror_streaming!(self, batch_get_documents, rpc!("BatchGetDocuments"), request,
-            rewrite: rewrite_batch_get, learn: learn_batch_get, view: batch_got)
+            rewrite: rewrite_batch_get, learn: learn_batch_get, restore: restore_batch_get,
+            view: batch_got)
     }
 
     async fn begin_transaction(
@@ -488,7 +717,7 @@ impl Firestore for FirestoreShadow {
         request: Request<CommitRequest>,
     ) -> Result<Response<CommitResponse>, Status> {
         mirror_unary!(self, commit, rpc!("Commit"), request,
-            rewrite: rewrite_commit, learn: nothing_to_learn, view: committed)
+            rewrite: rewrite_commit, learn: learn_commit, view: committed)
     }
 
     async fn rollback(&self, request: Request<RollbackRequest>) -> Result<Response<()>, Status> {
@@ -503,7 +732,7 @@ impl Firestore for FirestoreShadow {
         request: Request<RunQueryRequest>,
     ) -> Result<Response<Self::RunQueryStream>, Status> {
         mirror_streaming!(self, run_query, rpc!("RunQuery"), request,
-            rewrite: rewrite_query, learn: learn_query, view: queried)
+            rewrite: rewrite_query, learn: learn_query, restore: restore_query, view: queried)
     }
 
     type ExecutePipelineStream = BoxStream<ExecutePipelineResponse>;
@@ -585,7 +814,7 @@ impl Firestore for FirestoreShadow {
         request: Request<BatchWriteRequest>,
     ) -> Result<Response<BatchWriteResponse>, Status> {
         mirror_unary!(self, batch_write, rpc!("BatchWrite"), request,
-            rewrite: as_is, learn: nothing_to_learn, view: batch_written)
+            rewrite: rewrite_batch_write, learn: learn_batch_write, view: batch_written)
     }
 
     async fn create_document(
@@ -593,7 +822,8 @@ impl Firestore for FirestoreShadow {
         request: Request<CreateDocumentRequest>,
     ) -> Result<Response<Document>, Status> {
         mirror_unary!(self, create_document, rpc!("CreateDocument"), request,
-            rewrite: as_is, learn: nothing_to_learn, view: document)
+            rewrite: as_is, follow: follow_create, learn: learn_document,
+            restore: restore_document, view: document)
     }
 }
 
@@ -601,8 +831,6 @@ impl Firestore for FirestoreShadow {
 mod tests {
     use super::*;
     use crate::protos::google::firestore::v1::{ArrayValue, MapValue};
-    use prost_types::Timestamp;
-    use std::collections::HashMap;
 
     fn timestamp(seconds: i64) -> Option<Timestamp> {
         Some(Timestamp { seconds, nanos: 0 })

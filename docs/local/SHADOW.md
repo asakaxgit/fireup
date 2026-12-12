@@ -132,9 +132,11 @@ answer is compared through a view:
 
 - **Left out:** create, update, read and commit times, Datastore versions,
   execution statistics, and Datastore `index_updates`. `serverTimestamp`
-  results are blanked, and so are ids each side allocated itself (the last
-  id in a key from Datastore `AllocateIds` or `Commit`; the ids of its
-  ancestors came from the request and are compared).
+  results in a write's own answer are blanked, and so are ids each side
+  allocated itself (the last id in a key from Datastore `AllocateIds` or
+  `Commit`; the ids of its ancestors came from the request and are compared).
+- **Swapped back to the primary's:** a `serverTimestamp` value the shadow
+  stored, when a later read returns it. See below.
 - **Kept as present or absent:** transaction ids, page tokens, and cursors,
   including each Datastore query result's cursor and `skipped_cursor`. The
   bytes are each side's own. Whether a value came back at all is part of the
@@ -160,6 +162,36 @@ Pairs are kept in memory, at most 10,000 of each kind, oldest forgotten first.
 If the client sends a value the proxy never paired, it goes to the shadow
 unchanged. The shadow's error is then reported as a divergence; the proxy does
 not guess.
+
+## What the shadow takes from the primary
+
+The shadow's copy of a call is sent after the primary has answered, so it can
+carry what the primary settled. Without this, the first server-chosen value
+would make every later call that uses it diverge.
+
+- **Ids the primary picked.** A `CreateDocument` without a document id, and
+  a Datastore `Commit` that inserts or upserts under an incomplete key, reach
+  the shadow with the id the primary chose. Later reads and writes by that
+  name or key find the same document or entity on both sides. The shadow's
+  own id generation is not tested this way.
+- **Update times and versions in preconditions.** Each side stamps a write
+  from its own clock. The proxy pairs the two stamps for each document or
+  entity whenever both sides return them: from a write's results, and from
+  every document or entity a read returns. A precondition on `update_time`
+  (Firestore `current_document`, Datastore `update_time` or `base_version`)
+  that the client copied from a primary answer reaches the shadow with the
+  shadow's own stamp for that document.
+- **Server timestamps in later reads.** When a write's `serverTimestamp`
+  transform returns a time on each side, the proxy pairs the two for that
+  document or entity. A later read of the document has the shadow's time
+  swapped for the primary's before the answers are compared, at any depth in
+  its fields. The shadow still stores its own time; only the comparison
+  treats the two as one.
+
+Stamps are paired per document or entity, at most 10,000 of each kind,
+oldest forgotten first. A precondition or server timestamp whose pairing was
+forgotten, or never seen (a document seeded on both sides and not read
+through the proxy since), reaches the comparison unchanged and diverges.
 
 ## Ordering and latency
 
@@ -212,20 +244,13 @@ one at a time.
   relayed to a plaintext primary byte for byte, and closed when the primary is
   TLS. Point `FIREBASE_AUTH_EMULATOR_HOST` wherever the application already
   points it.
-- **Ids allocated by the server.** These are left out of the comparison but
-  not paired. A later Datastore read by an id that the primary allocated finds
-  nothing on the shadow and diverges. Use named keys, or client-allocated ids,
-  for entities you want to compare reads of.
-- **Update-time preconditions.** A write conditioned on `update_time` (or a
-  Datastore `base_version`) carries a time or version the primary returned.
-  It reaches the shadow unchanged, where it does not match, so the write
-  fails on the shadow and leaves it behind the primary.
-- **Server timestamps after the write.** A `serverTimestamp` result is blanked
-  in the write's own answer, but the stored value is each side's own clock, so
-  later reads of that field diverge.
-- **`CreateDocument` without a document id.** Each side picks its own id, so
-  the answers differ by name. The Node SDK's `add()` picks the id on the client
-  and is not affected.
+- **Ids from `AllocateIds`.** Each side allocates its own, and the answers
+  are compared as allocated, not by value. An entity the client then writes
+  under an allocated id reaches both sides under the primary's id, so the
+  shadow holds it under an id it never allocated itself.
+- **Server timestamps in queries.** A query that filters or orders on a
+  server-set time compares the shadow's own times, so it can select or order
+  documents differently from the primary.
 - **Plaintext metadata.** A `host:port` backend is dialled in plaintext, as
   emulators and `fireup local` expect. Client request metadata, including
   `authorization`, goes to the shadow, and to the primary unless
@@ -239,7 +264,11 @@ the proxy. It covers agreement and mirroring, a planted divergence (the client
 still gets the primary), Firestore and Datastore transactions, page-token and
 cursor paging, a shadow that is down, a shadow that never answers (the
 client's short deadline is still met), a slow shadow that still gets a
-transaction and a read-after-write in order, error-code comparison, a listing
+transaction and a read-after-write in order, an update-time precondition
+copied from a commit and from a read, a server timestamp read back, a
+document created without an id, a Datastore insert under an incomplete key
+read back and updated under an update-time guard, error-code comparison, a
+listing
 over tonic's 4 MiB default, HTTP/1.1 relay and its shutdown, the report file,
 that the token command's token reaches the primary and never the shadow, and
 that a token command refuses a non-loopback bind unless
@@ -257,7 +286,9 @@ part of CI:
 
 Together, 146 calls matched. Every divergence is one of the expected kinds
 described above. The timestamp reads differ by a millisecond: the shadow
-applies each write a moment after the primary does.
+applies each write a moment after the primary does. These runs predate the
+proxy swapping server timestamps back to the primary's, and have not been
+repeated since; the timestamp divergences should no longer appear.
 
 Against production, without credentials on the test host: the Node SDK read a
 document through the proxy with `--primary https://firestore.googleapis.com`
