@@ -15,15 +15,18 @@ use fireup::protos::google::datastore::v1::datastore_client::DatastoreClient;
 use fireup::protos::google::datastore::v1::key::path_element::IdType;
 use fireup::protos::google::datastore::v1::key::PathElement;
 use fireup::protos::google::datastore::v1::{
-    commit_request, mutation, read_options, run_query_request, BeginTransactionRequest as DsBegin,
-    CommitRequest as DsCommit, Entity, Key, KindExpression, LookupRequest, Mutation, Query,
-    ReadOptions, RunQueryRequest as DsRunQuery, Value as DsValue,
+    commit_request, mutation, property_transform, read_options, run_query_request,
+    BeginTransactionRequest as DsBegin, CommitRequest as DsCommit, Entity, Key, KindExpression,
+    LookupRequest, Mutation, PropertyTransform, Query, ReadOptions, RunQueryRequest as DsRunQuery,
+    Value as DsValue,
 };
 use fireup::protos::google::firestore::v1::{
-    firestore_client::FirestoreClient, get_document_request, run_query_request::QueryType,
-    structured_query::CollectionSelector, value::ValueType, write::Operation,
-    BeginTransactionRequest, CommitRequest, CreateDocumentRequest, Document, GetDocumentRequest,
-    ListDocumentsRequest, RunQueryRequest, StructuredQuery, Value, Write,
+    document_transform::field_transform, document_transform::FieldTransform,
+    firestore_client::FirestoreClient, get_document_request, precondition,
+    run_query_request::QueryType, structured_query::CollectionSelector, value::ValueType,
+    write::Operation, BeginTransactionRequest, CommitRequest, CreateDocumentRequest, Document,
+    GetDocumentRequest, ListDocumentsRequest, Precondition, RunQueryRequest, StructuredQuery,
+    UpdateDocumentRequest, Value, Write, WriteResult,
 };
 use fireup::shadow::{self, ShadowConfig, Summary};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -42,12 +45,23 @@ struct Rig {
 
 impl Rig {
     async fn start() -> Self {
+        Self::start_with_shadow_delay(Duration::ZERO).await
+    }
+
+    /// A rig whose shadow gets every call `delay` after the primary does, so
+    /// every time either side stamps from its clock differs between them.
+    async fn start_with_shadow_delay(delay: Duration) -> Self {
         let primary = spawn_local().await;
         let shadow = spawn_local().await;
+        let shadow_addr = if delay.is_zero() {
+            shadow.addr
+        } else {
+            delayed(shadow.addr, delay).await
+        };
         let proxy = shadow::spawn(ShadowConfig::new(
             "127.0.0.1:0".parse().expect("bind address"),
             primary.addr.to_string(),
-            shadow.addr.to_string(),
+            shadow_addr.to_string(),
         ))
         .await
         .expect("proxy binds");
@@ -910,4 +924,220 @@ async fn a_slow_shadow_still_gets_each_call_after_the_ones_it_depends_on() {
     proxy.shutdown().await.expect("proxy shuts down");
     primary.shutdown().await.expect("primary shuts down");
     shadow_server.shutdown().await.expect("shadow shuts down");
+}
+
+/// A Firestore write of `name: <text>` to `users/<id>`.
+fn put(id: &str, text: &str) -> Write {
+    Write {
+        operation: Some(Operation::Update(Document {
+            name: format!("{ROOT}/users/{id}"),
+            fields: HashMap::from([("name".to_string(), string_value(text))]),
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+}
+
+async fn commit(client: &mut FirestoreClient<Channel>, writes: Vec<Write>) -> Vec<WriteResult> {
+    client
+        .commit(CommitRequest {
+            database: DATABASE.to_string(),
+            writes,
+            ..Default::default()
+        })
+        .await
+        .expect("commit")
+        .into_inner()
+        .write_results
+}
+
+#[tokio::test]
+async fn an_update_time_precondition_from_the_primary_holds_on_the_shadow() {
+    // Each side stamps the write from its own clock, 20 ms apart.
+    let rig = Rig::start_with_shadow_delay(Duration::from_millis(20)).await;
+    let mut client = rig.firestore().await;
+
+    // A precondition copied from a commit's answer.
+    let written = commit(&mut client, vec![put("carol", "Carol")]).await[0]
+        .update_time
+        .clone();
+    let mut guarded = put("carol", "Carol 2");
+    guarded.current_document = Some(Precondition {
+        condition_type: written.map(precondition::ConditionType::UpdateTime),
+    });
+    commit(&mut client, vec![guarded]).await;
+
+    // And one copied from a read.
+    let read = client
+        .get_document(GetDocumentRequest {
+            name: format!("{ROOT}/users/carol"),
+            ..Default::default()
+        })
+        .await
+        .expect("get")
+        .into_inner();
+    client
+        .update_document(UpdateDocumentRequest {
+            document: Some(Document {
+                name: read.name.clone(),
+                fields: HashMap::from([("name".to_string(), string_value("Carol 3"))]),
+                ..Default::default()
+            }),
+            current_document: Some(Precondition {
+                condition_type: read.update_time.map(precondition::ConditionType::UpdateTime),
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("update");
+
+    rig.assert_no_divergence().await;
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_server_timestamp_reads_back_equal_on_both_sides() {
+    let rig = Rig::start_with_shadow_delay(Duration::from_millis(20)).await;
+    let mut client = rig.firestore().await;
+
+    let mut stamped = put("dave", "Dave");
+    stamped.update_transforms = vec![FieldTransform {
+        field_path: "seen".to_string(),
+        transform_type: Some(field_transform::TransformType::SetToServerValue(
+            field_transform::ServerValue::RequestTime as i32,
+        )),
+    }];
+    commit(&mut client, vec![stamped]).await;
+
+    client
+        .get_document(GetDocumentRequest {
+            name: format!("{ROOT}/users/dave"),
+            ..Default::default()
+        })
+        .await
+        .expect("get");
+    query_names(&mut client, "users").await;
+
+    rig.assert_no_divergence().await;
+    // The shadow really stored a time of its own: only the comparison is
+    // spared it.
+    let stored = |document: Document| document.fields["seen"].clone();
+    let get = GetDocumentRequest {
+        name: format!("{ROOT}/users/dave"),
+        ..Default::default()
+    };
+    let primary = firestore_at(rig.primary.addr)
+        .await
+        .get_document(get.clone())
+        .await
+        .expect("get from the primary")
+        .into_inner();
+    let shadow = firestore_at(rig.shadow.addr)
+        .await
+        .get_document(get)
+        .await
+        .expect("get from the shadow")
+        .into_inner();
+    assert_ne!(stored(primary), stored(shadow));
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_document_created_without_an_id_gets_the_primarys_id_on_the_shadow() {
+    let rig = Rig::start().await;
+    let mut client = rig.firestore().await;
+
+    let created = client
+        .create_document(create("users", "", "Erin"))
+        .await
+        .expect("create")
+        .into_inner();
+    client
+        .get_document(GetDocumentRequest {
+            name: created.name.clone(),
+            ..Default::default()
+        })
+        .await
+        .expect("get");
+
+    rig.assert_no_divergence().await;
+    let mut shadow = firestore_at(rig.shadow.addr).await;
+    assert_eq!(query_names(&mut shadow, "users").await, [created.name]);
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn datastore_follows_allocated_ids_versions_and_server_times() {
+    let rig = Rig::start_with_shadow_delay(Duration::from_millis(20)).await;
+    let mut client = rig.datastore().await;
+
+    // An insert under an incomplete key, with a server-set timestamp.
+    let incomplete = Key {
+        partition_id: None,
+        path: vec![PathElement {
+            kind: "Task".to_string(),
+            id_type: None,
+        }],
+    };
+    let mut insert = upsert("unused");
+    insert.operation = Some(mutation::Operation::Insert(Entity {
+        key: Some(incomplete),
+        ..Default::default()
+    }));
+    insert.property_transforms = vec![PropertyTransform {
+        property: "touched".to_string(),
+        transform_type: Some(property_transform::TransformType::SetToServerValue(
+            property_transform::ServerValue::RequestTime as i32,
+        )),
+    }];
+    let allocated = client
+        .commit(DsCommit {
+            project_id: PROJECT.to_string(),
+            mode: commit_request::Mode::NonTransactional as i32,
+            mutations: vec![insert],
+            ..Default::default()
+        })
+        .await
+        .expect("insert")
+        .into_inner()
+        .mutation_results[0]
+        .key
+        .clone()
+        .expect("an allocated key");
+
+    // Read it back by the primary's id, then write to it guarded by the
+    // update time that read returned. (`fireup local` does not serve
+    // `base_version`; versions are paired the same way.)
+    let found = client
+        .lookup(LookupRequest {
+            project_id: PROJECT.to_string(),
+            keys: vec![allocated.clone()],
+            ..Default::default()
+        })
+        .await
+        .expect("lookup")
+        .into_inner()
+        .found;
+    assert_eq!(found.len(), 1, "the primary has the entity");
+    let read_at = found[0].update_time.clone().expect("an update time");
+
+    let mut guarded = upsert("unused");
+    guarded.operation = Some(mutation::Operation::Update(Entity {
+        key: Some(allocated),
+        ..Default::default()
+    }));
+    guarded.conflict_detection_strategy =
+        Some(mutation::ConflictDetectionStrategy::UpdateTime(read_at));
+    client
+        .commit(DsCommit {
+            project_id: PROJECT.to_string(),
+            mode: commit_request::Mode::NonTransactional as i32,
+            mutations: vec![guarded],
+            ..Default::default()
+        })
+        .await
+        .expect("guarded update");
+
+    rig.assert_no_divergence().await;
+    rig.shutdown().await;
 }

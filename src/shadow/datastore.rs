@@ -1,7 +1,9 @@
 //! The `google.datastore.v1.Datastore` side of the shadow proxy.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use prost_types::Timestamp;
 use tonic::transport::Channel;
 use tonic::{Request, Response, Status};
 
@@ -10,13 +12,13 @@ use crate::protos::google::datastore::v1::datastore_client::DatastoreClient;
 use crate::protos::google::datastore::v1::datastore_server::Datastore;
 use crate::protos::google::datastore::v1::value::ValueType;
 use crate::protos::google::datastore::v1::{
-    aggregation_query, commit_request, key::path_element::IdType, read_options,
+    aggregation_query, commit_request, key::path_element::IdType, mutation, read_options,
     run_aggregation_query_request, run_query_request, transaction_options, AggregationResult,
     AllocateIdsRequest, AllocateIdsResponse, BeginTransactionRequest, BeginTransactionResponse,
     CommitRequest, CommitResponse, Entity, EntityResult, Key, LookupRequest, LookupResponse,
-    MutationResult, Query, QueryResultBatch, ReadOptions, ReserveIdsRequest, ReserveIdsResponse,
-    RollbackRequest, RollbackResponse, RunAggregationQueryRequest, RunAggregationQueryResponse,
-    RunQueryRequest, RunQueryResponse, TransactionOptions, Value,
+    Mutation, MutationResult, Query, QueryResultBatch, ReadOptions, ReserveIdsRequest,
+    ReserveIdsResponse, RollbackRequest, RollbackResponse, RunAggregationQueryRequest,
+    RunAggregationQueryResponse, RunQueryRequest, RunQueryResponse, TransactionOptions, Value,
 };
 
 /// Fully qualified name of a Datastore RPC, as it appears in the report.
@@ -114,6 +116,77 @@ fn rewrite_commit(mirror: &Mirror, request: &mut CommitRequest) {
         }
         None => {}
     }
+    request
+        .mutations
+        .iter_mut()
+        .for_each(|mutation| rewrite_conflict_detection(mirror, mutation));
+}
+
+/// A base version or update time the client copied from a primary answer,
+/// swapped for the shadow's own for that entity.
+fn rewrite_conflict_detection(mirror: &Mirror, mutation: &mut Mutation) {
+    use mutation::ConflictDetectionStrategy;
+    let Some(scope) = mutated_key(mutation).map(entity_scope) else {
+        return;
+    };
+    match &mut mutation.conflict_detection_strategy {
+        Some(ConflictDetectionStrategy::BaseVersion(version)) => {
+            mirror.update_times.translate_version(&scope, version)
+        }
+        Some(ConflictDetectionStrategy::UpdateTime(time)) => {
+            mirror.update_times.translate_time(&scope, time)
+        }
+        None => {}
+    }
+}
+
+/// An entity written under an incomplete key gets the id the primary allocated
+/// on the shadow too, so later calls naming it reach the same entity on both
+/// sides. The primary returns a key only for the mutations that allocated one.
+fn follow_commit(request: &mut CommitRequest, primary: Result<&CommitResponse, &Status>) {
+    let Ok(primary) = primary else {
+        return;
+    };
+    for (mutation, result) in request.mutations.iter_mut().zip(&primary.mutation_results) {
+        let allocated = result
+            .key
+            .as_ref()
+            .and_then(|key| key.path.last())
+            .and_then(|leaf| leaf.id_type.clone());
+        let leaf = match &mut mutation.operation {
+            Some(mutation::Operation::Insert(entity) | mutation::Operation::Upsert(entity)) => {
+                entity.key.as_mut().and_then(|key| key.path.last_mut())
+            }
+            _ => None,
+        };
+        if let (Some(leaf), Some(allocated)) = (leaf, allocated) {
+            if leaf.id_type.is_none() {
+                leaf.id_type = Some(allocated);
+            }
+        }
+    }
+}
+
+/// The key a mutation writes, as the client sent it.
+fn mutated_key(mutation: &Mutation) -> Option<&Key> {
+    use mutation::Operation;
+    match mutation.operation.as_ref()? {
+        Operation::Insert(entity) | Operation::Update(entity) | Operation::Upsert(entity) => {
+            entity.key.as_ref()
+        }
+        Operation::Delete(key) => Some(key),
+    }
+}
+
+/// What a stamp is paired under: the entity's namespace and path. The project
+/// and database are left out, because a client may leave them unset in a
+/// request while the answer fills them in.
+fn entity_scope(key: &Key) -> String {
+    let namespace = key
+        .partition_id
+        .as_ref()
+        .map_or("", |partition| partition.namespace_id.as_str());
+    format!("{namespace}/{:?}", key.path)
 }
 
 fn rewrite_rollback(mirror: &Mirror, request: &mut RollbackRequest) {
@@ -125,6 +198,7 @@ fn rewrite_rollback(mirror: &Mirror, request: &mut RollbackRequest) {
 
 fn learn_lookup(
     mirror: &Mirror,
+    _: &LookupRequest,
     primary: Result<&LookupResponse, &Status>,
     shadow: Result<&LookupResponse, &Status>,
 ) {
@@ -132,11 +206,13 @@ fn learn_lookup(
         mirror
             .transactions
             .learn(&primary.transaction, &shadow.transaction);
+        learn_update_times(mirror, &primary.found, &shadow.found);
     }
 }
 
 fn learn_query(
     mirror: &Mirror,
+    _: &RunQueryRequest,
     primary: Result<&RunQueryResponse, &Status>,
     shadow: Result<&RunQueryResponse, &Status>,
 ) {
@@ -160,11 +236,13 @@ fn learn_query(
         for (primary, shadow) in primary.entity_results.iter().zip(&shadow.entity_results) {
             mirror.cursors.learn(&primary.cursor, &shadow.cursor);
         }
+        learn_update_times(mirror, &primary.entity_results, &shadow.entity_results);
     }
 }
 
 fn learn_aggregation(
     mirror: &Mirror,
+    _: &RunAggregationQueryRequest,
     primary: Result<&RunAggregationQueryResponse, &Status>,
     shadow: Result<&RunAggregationQueryResponse, &Status>,
 ) {
@@ -177,6 +255,7 @@ fn learn_aggregation(
 
 fn learn_begin(
     mirror: &Mirror,
+    _: &BeginTransactionRequest,
     primary: Result<&BeginTransactionResponse, &Status>,
     shadow: Result<&BeginTransactionResponse, &Status>,
 ) {
@@ -184,6 +263,126 @@ fn learn_begin(
         mirror
             .transactions
             .learn(&primary.transaction, &shadow.transaction);
+    }
+}
+
+fn learn_commit(
+    mirror: &Mirror,
+    request: &CommitRequest,
+    primary: Result<&CommitResponse, &Status>,
+    shadow: Result<&CommitResponse, &Status>,
+) {
+    let (Ok(primary), Ok(shadow)) = (primary, shadow) else {
+        return;
+    };
+    let results = primary.mutation_results.iter().zip(&shadow.mutation_results);
+    for (mutation, (primary, shadow)) in request.mutations.iter().zip(results) {
+        // An allocated key is only in the answer.
+        let Some(key) = primary.key.as_ref().or_else(|| mutated_key(mutation)) else {
+            continue;
+        };
+        let scope = entity_scope(key);
+        learn_stamps(
+            mirror,
+            &scope,
+            (primary.version, primary.update_time.as_ref()),
+            (shadow.version, shadow.update_time.as_ref()),
+        );
+        let transformed = primary.transform_results.iter().zip(&shadow.transform_results);
+        for (primary, shadow) in transformed {
+            if let (
+                Some(ValueType::TimestampValue(primary)),
+                Some(ValueType::TimestampValue(shadow)),
+            ) = (&primary.value_type, &shadow.value_type)
+            {
+                // Looked up from the shadow's side when a read is compared.
+                mirror.server_times.learn_time(&scope, shadow, primary);
+            }
+        }
+    }
+}
+
+/// Pair each entity's version and update time on both sides, matched by key.
+fn learn_update_times(mirror: &Mirror, primary: &[EntityResult], shadow: &[EntityResult]) {
+    let scoped = |result: &EntityResult| Some(entity_scope(result.entity.as_ref()?.key.as_ref()?));
+    let shadow: HashMap<String, &EntityResult> = shadow
+        .iter()
+        .filter_map(|result| Some((scoped(result)?, result)))
+        .collect();
+    for primary in primary {
+        let Some(scope) = scoped(primary) else {
+            continue;
+        };
+        if let Some(shadow) = shadow.get(&scope) {
+            learn_stamps(
+                mirror,
+                &scope,
+                (primary.version, primary.update_time.as_ref()),
+                (shadow.version, shadow.update_time.as_ref()),
+            );
+        }
+    }
+}
+
+fn learn_stamps(
+    mirror: &Mirror,
+    scope: &str,
+    (primary_version, primary_time): (i64, Option<&Timestamp>),
+    (shadow_version, shadow_time): (i64, Option<&Timestamp>),
+) {
+    mirror
+        .update_times
+        .learn_version(scope, primary_version, shadow_version);
+    if let (Some(primary), Some(shadow)) = (primary_time, shadow_time) {
+        mirror.update_times.learn_time(scope, primary, shadow);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Restoring: the shadow's own server-set timestamps in its answer, swapped for
+// the primary's before the two are compared.
+
+fn restore_lookup(mirror: &Mirror, response: &mut LookupResponse) {
+    response
+        .found
+        .iter_mut()
+        .for_each(|result| restore_result(mirror, result));
+}
+
+fn restore_query(mirror: &Mirror, response: &mut RunQueryResponse) {
+    if let Some(batch) = &mut response.batch {
+        batch
+            .entity_results
+            .iter_mut()
+            .for_each(|result| restore_result(mirror, result));
+    }
+}
+
+fn restore_result(mirror: &Mirror, result: &mut EntityResult) {
+    let Some(entity) = &mut result.entity else {
+        return;
+    };
+    let Some(scope) = entity.key.as_ref().map(entity_scope) else {
+        return;
+    };
+    entity
+        .properties
+        .values_mut()
+        .for_each(|value| restore_value(mirror, &scope, value));
+}
+
+fn restore_value(mirror: &Mirror, scope: &str, value: &mut Value) {
+    match &mut value.value_type {
+        Some(ValueType::TimestampValue(time)) => mirror.server_times.translate_time(scope, time),
+        Some(ValueType::ArrayValue(array)) => array
+            .values
+            .iter_mut()
+            .for_each(|value| restore_value(mirror, scope, value)),
+        Some(ValueType::EntityValue(entity)) => entity
+            .properties
+            .values_mut()
+            .for_each(|value| restore_value(mirror, scope, value)),
+        _ => {}
     }
 }
 
@@ -330,12 +529,14 @@ fn began(response: &BeginTransactionResponse) -> bool {
     present(&response.transaction)
 }
 
-/// A mutation result as a client can rely on it: the key only says *that* an
-/// id was allocated, and a server timestamp a transform produced is each
-/// backend's own clock.
+/// A mutation result as a client can rely on it. The allocated key is left
+/// out: the shadow's copy of the write already carries the id the primary
+/// allocated (see [`follow_commit`]), so the shadow allocates nothing and
+/// answers with no key. Reads by that key compare what was written. A server
+/// timestamp a transform produced is each backend's own clock.
 fn mutation_result(result: &MutationResult) -> MutationResult {
     MutationResult {
-        key: result.key.as_ref().map(without_allocated_id),
+        key: None,
         version: 0,
         create_time: None,
         update_time: None,
@@ -379,7 +580,7 @@ impl Datastore for DatastoreShadow {
         request: Request<LookupRequest>,
     ) -> Result<Response<LookupResponse>, Status> {
         mirror_unary!(self, lookup, rpc!("Lookup"), request,
-            rewrite: rewrite_lookup, learn: learn_lookup, view: looked_up)
+            rewrite: rewrite_lookup, learn: learn_lookup, restore: restore_lookup, view: looked_up)
     }
 
     async fn run_query(
@@ -387,7 +588,7 @@ impl Datastore for DatastoreShadow {
         request: Request<RunQueryRequest>,
     ) -> Result<Response<RunQueryResponse>, Status> {
         mirror_unary!(self, run_query, rpc!("RunQuery"), request,
-            rewrite: rewrite_query, learn: learn_query, view: queried)
+            rewrite: rewrite_query, learn: learn_query, restore: restore_query, view: queried)
     }
 
     async fn run_aggregation_query(
@@ -411,7 +612,8 @@ impl Datastore for DatastoreShadow {
         request: Request<CommitRequest>,
     ) -> Result<Response<CommitResponse>, Status> {
         mirror_unary!(self, commit, rpc!("Commit"), request,
-            rewrite: rewrite_commit, learn: nothing_to_learn, view: committed)
+            rewrite: rewrite_commit, follow: follow_commit, learn: learn_commit,
+            view: committed)
     }
 
     async fn rollback(
@@ -443,7 +645,6 @@ impl Datastore for DatastoreShadow {
 mod tests {
     use super::*;
     use crate::protos::google::datastore::v1::key::PathElement;
-    use std::collections::HashMap;
 
     fn key(kind: &str, id: IdType) -> Key {
         Key {

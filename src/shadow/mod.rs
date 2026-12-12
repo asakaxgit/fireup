@@ -16,6 +16,12 @@
 //!   ([`Correspondence`]), and rewrites the primary's value into the shadow's
 //!   own when the client hands it back in a later call. Without that, the first
 //!   transaction would make every following call in it diverge.
+//! * **The shadow follows the primary's choices.** An id the primary picked
+//!   for a new document or entity goes into the shadow's copy of the write.
+//!   Update times and versions are paired per document ([`Stamps`]), so a
+//!   precondition the client copied from a primary answer reaches the shadow
+//!   with the shadow's own. A `serverTimestamp` the shadow stored is swapped
+//!   for the primary's before a later read is compared.
 //! * **Answers are compared through a view** that leaves out what a client
 //!   cannot rely on to be equal: commit and read times, document versions,
 //!   execution statistics, and the bytes of opaque values (their *presence* is
@@ -43,13 +49,18 @@
 /// `mirror`.
 ///
 /// `rewrite` adapts the shadow's copy of the request (swapping in its own
-/// transaction ids and tokens), `learn` sees both raw answers so it can pair the
-/// opaque values they carry, and `view` is what gets compared. The client gets
-/// the primary's answer as soon as there is one; the shadow's copy is rewritten,
-/// sent and compared in the background, after the shadow calls it may depend on.
+/// transaction ids and tokens), and the optional `follow` copies into it what
+/// the primary's answer settled, such as an id the primary picked. `learn`
+/// sees the request and both raw answers so it can pair the opaque values and
+/// stamps they carry, the optional `restore` swaps the shadow's own stamps in
+/// its answer for the primary's, and `view` is what gets compared. The client
+/// gets the primary's answer as soon as there is one; the shadow's copy is
+/// rewritten, sent and compared in the background, after the shadow calls it
+/// may depend on.
 macro_rules! mirror_unary {
     ($proxy:expr, $rpc:ident, $method:expr, $request:expr,
-     rewrite: $rewrite:expr, learn: $learn:expr, view: $view:expr $(,)?) => {{
+     rewrite: $rewrite:expr, $(follow: $follow:expr,)? learn: $learn:expr,
+     $(restore: $restore:expr,)? view: $view:expr $(,)?) => {{
         let proxy = $proxy;
         let (metadata, _, message) = $request.into_parts();
         let after = proxy.mirror.backlog.running();
@@ -70,16 +81,29 @@ macro_rules! mirror_unary {
                 $crate::shadow::finished(after).await;
                 let mut shadowed = message.clone();
                 $rewrite(&*mirror, &mut shadowed);
-                let shadow = mirror
+                $($follow(&mut shadowed, primary.as_ref());)?
+                // Only changed when there is a `restore`.
+                #[allow(unused_mut)]
+                let mut shadow = mirror
                     .within_timeout(shadow.$rpc($crate::shadow::outgoing(&metadata, shadowed)))
                     .await;
 
-                let (primary, shadow) = (
+                $learn(
+                    &*mirror,
+                    &message,
                     primary.as_ref(),
                     shadow.as_ref().map(tonic::Response::get_ref),
                 );
-                $learn(&*mirror, primary, shadow);
-                mirror.compare($method, &message, primary, shadow, $view);
+                $(if let Ok(answer) = &mut shadow {
+                    $restore(&*mirror, answer.get_mut());
+                })?
+                mirror.compare(
+                    $method,
+                    &message,
+                    primary.as_ref(),
+                    shadow.as_ref().map(tonic::Response::get_ref),
+                    $view,
+                );
             });
         }
         answer
@@ -89,10 +113,12 @@ macro_rules! mirror_unary {
 /// [`mirror_unary!`] for a server-streaming RPC. The primary's stream is read
 /// to the end and replayed to the client; in the background the shadow's is
 /// read too, and the two are compared as a whole. `learn` sees every item each
-/// side sent, including those before an error.
+/// side sent, including those before an error, and `restore` sees each of the
+/// shadow's items.
 macro_rules! mirror_streaming {
     ($proxy:expr, $rpc:ident, $method:expr, $request:expr,
-     rewrite: $rewrite:expr, learn: $learn:expr, view: $view:expr $(,)?) => {{
+     rewrite: $rewrite:expr, learn: $learn:expr, $(restore: $restore:expr,)?
+     view: $view:expr $(,)?) => {{
         let proxy = $proxy;
         let (metadata, _, message) = $request.into_parts();
         let after = proxy.mirror.backlog.running();
@@ -113,7 +139,9 @@ macro_rules! mirror_streaming {
                 $crate::shadow::finished(after).await;
                 let mut shadowed = message.clone();
                 $rewrite(&*mirror, &mut shadowed);
-                let shadow = mirror
+                // Only changed when there is a `restore`.
+                #[allow(unused_mut)]
+                let mut shadow = mirror
                     .within_timeout($crate::shadow::collect(
                         shadow.$rpc($crate::shadow::outgoing(&metadata, shadowed)),
                     ))
@@ -121,9 +149,15 @@ macro_rules! mirror_streaming {
 
                 $learn(
                     &*mirror,
+                    &message,
                     primary.as_ref().map_or(&[][..], |c| c.items.as_slice()),
                     shadow.as_ref().map_or(&[][..], |c| c.items.as_slice()),
                 );
+                $(if let Ok(collected) = &mut shadow {
+                    for item in &mut collected.items {
+                        $restore(&*mirror, item);
+                    }
+                })?
                 mirror.compare(
                     $method,
                     &message,
@@ -166,7 +200,7 @@ use tracing::{debug, info, warn};
 pub use datastore::DatastoreShadow;
 pub use firestore::FirestoreShadow;
 pub use report::{Divergence, Report, Summary};
-pub use tokens::Correspondence;
+pub use tokens::{Correspondence, Stamps};
 pub use upstream::Upstream;
 
 use crate::protos::google::datastore::v1::datastore_server::DatastoreServer;
@@ -255,6 +289,12 @@ pub(crate) struct Mirror {
     page_tokens: Correspondence,
     /// Datastore query cursors.
     cursors: Correspondence,
+    /// The shadow's update time or version for the primary's, per document or
+    /// entity, for preconditions the client copied from a primary answer.
+    update_times: Stamps,
+    /// The primary's `serverTimestamp` value for the shadow's, per document or
+    /// entity, so a later read of a server-set field compares equal.
+    server_times: Stamps,
 }
 
 impl Mirror {
@@ -563,7 +603,7 @@ impl RunningShadow {
 fn as_is<T>(_: &Mirror, _: &mut T) {}
 
 /// Nothing opaque in these answers to pair up.
-fn nothing_to_learn<T>(_: &Mirror, _: Result<&T, &Status>, _: Result<&T, &Status>) {}
+fn nothing_to_learn<R, T>(_: &Mirror, _: &R, _: Result<&T, &Status>, _: Result<&T, &Status>) {}
 
 /// Whether an opaque value is present. Its bytes are each side's own; whether
 /// there is one at all is part of the contract.
@@ -625,6 +665,8 @@ pub async fn spawn(config: ShadowConfig) -> Result<RunningShadow> {
         transactions: Correspondence::default(),
         page_tokens: Correspondence::default(),
         cursors: Correspondence::default(),
+        update_times: Stamps::default(),
+        server_times: Stamps::default(),
     });
 
     let listener = TcpListener::bind(config.addr)
