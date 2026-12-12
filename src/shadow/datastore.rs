@@ -529,12 +529,14 @@ fn began(response: &BeginTransactionResponse) -> bool {
     present(&response.transaction)
 }
 
-/// A mutation result as a client can rely on it: the key only says *that* an
-/// id was allocated, and a server timestamp a transform produced is each
-/// backend's own clock.
+/// A mutation result as a client can rely on it. The allocated key is left
+/// out: the shadow's copy of the write already carries the id the primary
+/// allocated (see [`follow_commit`]), so the shadow allocates nothing and
+/// answers with no key. Reads by that key compare what was written. A server
+/// timestamp a transform produced is each backend's own clock.
 fn mutation_result(result: &MutationResult) -> MutationResult {
     MutationResult {
-        key: result.key.as_ref().map(without_allocated_id),
+        key: None,
         version: 0,
         create_time: None,
         update_time: None,

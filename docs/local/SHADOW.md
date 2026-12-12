@@ -133,8 +133,10 @@ answer is compared through a view:
 - **Left out:** create, update, read and commit times, Datastore versions,
   execution statistics, and Datastore `index_updates`. `serverTimestamp`
   results in a write's own answer are blanked, and so are ids each side
-  allocated itself (the last id in a key from Datastore `AllocateIds` or
-  `Commit`; the ids of its ancestors came from the request and are compared).
+  allocated itself: the last id in a key from Datastore `AllocateIds` (the
+  ids of its ancestors came from the request and are compared), and the key
+  a Datastore `Commit` allocated, which the shadow never allocates (see
+  below).
 - **Swapped back to the primary's:** a `serverTimestamp` value the shadow
   stored, when a later read returns it. See below.
 - **Kept as present or absent:** transaction ids, page tokens, and cursors,
