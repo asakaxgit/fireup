@@ -11,6 +11,7 @@ use tonic::{Request, Response, Status, Streaming};
 use super::{
     as_is, first_present, nothing_to_learn, present, BoxStream, Mirror, Page, MAX_MESSAGE_SIZE,
 };
+use crate::local::query::FieldPath;
 use crate::protos::google::firestore::v1::firestore_client::FirestoreClient;
 use crate::protos::google::firestore::v1::firestore_server::Firestore;
 use crate::protos::google::firestore::v1::{
@@ -19,7 +20,8 @@ use crate::protos::google::firestore::v1::{
     run_query_request, transaction_options, value::ValueType, write, AggregationResult,
     BatchGetDocumentsRequest, BatchGetDocumentsResponse, BatchWriteRequest, BatchWriteResponse,
     BeginTransactionRequest, BeginTransactionResponse, CommitRequest, CommitResponse,
-    CreateDocumentRequest, Cursor, DeleteDocumentRequest, Document, ExecutePipelineRequest,
+    CreateDocumentRequest, Cursor, DeleteDocumentRequest, Document, DocumentMask,
+    ExecutePipelineRequest,
     ExecutePipelineResponse, GetDocumentRequest, ListCollectionIdsRequest,
     ListCollectionIdsResponse, ListDocumentsRequest, ListDocumentsResponse, ListenRequest,
     ListenResponse, PartitionQueryRequest, PartitionQueryResponse, Precondition, RollbackRequest,
@@ -242,6 +244,45 @@ fn learn_document<R>(
     }
 }
 
+/// An updated document: the fields the update replaced lose their server
+/// times, and its update time is paired.
+fn learn_update(
+    mirror: &Mirror,
+    request: &UpdateDocumentRequest,
+    primary: Result<&Document, &Status>,
+    shadow: Result<&Document, &Status>,
+) {
+    if let (Ok(primary), Ok(shadow)) = (primary, shadow) {
+        forget_written(mirror, &primary.name, request.update_mask.as_ref());
+        learn_update_times(mirror, [primary], [shadow]);
+    }
+}
+
+/// A created document starts with no server times, even under the name of
+/// one that was deleted.
+fn learn_create(
+    mirror: &Mirror,
+    _: &CreateDocumentRequest,
+    primary: Result<&Document, &Status>,
+    shadow: Result<&Document, &Status>,
+) {
+    if let (Ok(primary), Ok(shadow)) = (primary, shadow) {
+        mirror.server_times.forget_all(&primary.name);
+        learn_update_times(mirror, [primary], [shadow]);
+    }
+}
+
+fn learn_delete(
+    mirror: &Mirror,
+    request: &DeleteDocumentRequest,
+    primary: Result<&(), &Status>,
+    shadow: Result<&(), &Status>,
+) {
+    if let (Ok(_), Ok(_)) = (primary, shadow) {
+        mirror.server_times.forget_all(&request.name);
+    }
+}
+
 /// Pair each document's update time on both sides, matched by name, so a
 /// precondition the client builds from the primary's can be rewritten.
 fn learn_update_times<'a>(
@@ -276,6 +317,7 @@ fn learn_commit(
             &request.writes,
             &primary.write_results,
             &shadow.write_results,
+            &[],
         );
     }
 }
@@ -287,46 +329,91 @@ fn learn_batch_write(
     shadow: Result<&BatchWriteResponse, &Status>,
 ) {
     if let (Ok(primary), Ok(shadow)) = (primary, shadow) {
+        // A write the primary refused changed nothing there.
+        let failed: Vec<bool> = primary.status.iter().map(|status| status.code != 0).collect();
         learn_writes(
             mirror,
             &request.writes,
             &primary.write_results,
             &shadow.write_results,
+            &failed,
         );
     }
 }
 
 /// Each written document's update time, and each `serverTimestamp` a write
-/// stored, on both sides. Results line up with writes by position. A write
-/// that failed in a batch has no update time and pairs nothing.
+/// stored, on both sides. Results line up with writes by position, and a
+/// write's transform results with its transforms. `failed` marks the writes of
+/// a batch the primary refused; a commit applies all or none.
 fn learn_writes(
     mirror: &Mirror,
     writes: &[Write],
     primary: &[WriteResult],
     shadow: &[WriteResult],
+    failed: &[bool],
 ) {
-    for ((write, primary), shadow) in writes.iter().zip(primary).zip(shadow) {
-        let name = match &write.operation {
-            Some(write::Operation::Update(document)) => &document.name,
-            Some(write::Operation::Transform(transform)) => &transform.document,
-            // A deleted document has no update time to build a precondition on.
-            Some(write::Operation::Delete(_)) | None => continue,
+    let results = primary.iter().zip(shadow);
+    for (at, (write, (primary, shadow))) in writes.iter().zip(results).enumerate() {
+        if failed.get(at).copied().unwrap_or(false) {
+            continue;
+        }
+        let (name, transforms) = match &write.operation {
+            Some(write::Operation::Update(document)) => {
+                forget_written(mirror, &document.name, write.update_mask.as_ref());
+                (&document.name, &write.update_transforms)
+            }
+            Some(write::Operation::Transform(transform)) => {
+                (&transform.document, &transform.field_transforms)
+            }
+            // A deleted document has no update time to build a precondition
+            // on, and no fields left.
+            Some(write::Operation::Delete(name)) => {
+                mirror.server_times.forget_all(name);
+                continue;
+            }
+            None => continue,
         };
         if let (Some(primary), Some(shadow)) = (&primary.update_time, &shadow.update_time) {
             mirror.update_times.learn_time(name, primary, shadow);
         }
-        let transformed = primary.transform_results.iter().zip(&shadow.transform_results);
-        for (primary, shadow) in transformed {
+        let transformed = transforms
+            .iter()
+            .zip(&primary.transform_results)
+            .zip(&shadow.transform_results);
+        for ((transform, primary), shadow) in transformed {
+            let Some(path) = field_path(&transform.field_path) else {
+                continue;
+            };
+            // Whatever the transform stored replaced the field.
+            mirror.server_times.forget(name, &path);
             if let (
                 Some(ValueType::TimestampValue(primary)),
                 Some(ValueType::TimestampValue(shadow)),
             ) = (&primary.value_type, &shadow.value_type)
             {
-                // Looked up from the shadow's side when a read is compared.
-                mirror.server_times.learn_time(name, shadow, primary);
+                mirror.server_times.learn(name, &path, shadow, primary);
             }
         }
     }
+}
+
+/// Forget the server times a write replaces: the fields its mask names, or
+/// every field when it has no mask and so replaces the whole document.
+fn forget_written(mirror: &Mirror, name: &str, mask: Option<&DocumentMask>) {
+    match mask {
+        Some(mask) => mask
+            .field_paths
+            .iter()
+            .filter_map(|path| field_path(path))
+            .for_each(|path| mirror.server_times.forget(name, &path)),
+        None => mirror.server_times.forget_all(name),
+    }
+}
+
+/// A field path's segments. A malformed one makes both backends refuse the
+/// write, so it stores nothing to pair.
+fn field_path(text: &str) -> Option<Vec<String>> {
+    FieldPath::parse(text).ok().map(|path| path.segments().to_vec())
 }
 
 fn learn_partition(
@@ -424,44 +511,54 @@ fn learn_aggregation(
 // Restoring: the shadow's own `serverTimestamp` values in its answer, swapped
 // for the primary's before the two are compared.
 
-fn restore_document(mirror: &Mirror, document: &mut Document) {
+fn restore_document<R>(mirror: &Mirror, _: &R, document: &mut Document) {
     let Document { name, fields, .. } = document;
-    fields
-        .values_mut()
-        .for_each(|value| restore_value(mirror, name, value));
+    restore_fields(mirror, name, &mut Vec::new(), fields);
 }
 
-fn restore_value(mirror: &Mirror, name: &str, value: &mut Value) {
-    match &mut value.value_type {
-        Some(ValueType::TimestampValue(time)) => mirror.server_times.translate_time(name, time),
-        Some(ValueType::ArrayValue(array)) => array
-            .values
-            .iter_mut()
-            .for_each(|value| restore_value(mirror, name, value)),
-        Some(ValueType::MapValue(map)) => map
-            .fields
-            .values_mut()
-            .for_each(|value| restore_value(mirror, name, value)),
-        _ => {}
+/// Only maps are walked into: a field path never addresses an array element,
+/// so no transform stores a server time inside one.
+fn restore_fields(
+    mirror: &Mirror,
+    name: &str,
+    path: &mut Vec<String>,
+    fields: &mut HashMap<String, Value>,
+) {
+    for (field, value) in fields {
+        path.push(field.clone());
+        match &mut value.value_type {
+            Some(ValueType::TimestampValue(time)) => mirror.server_times.restore(name, path, time),
+            Some(ValueType::MapValue(map)) => restore_fields(mirror, name, path, &mut map.fields),
+            _ => {}
+        }
+        path.pop();
     }
 }
 
-fn restore_list(mirror: &Mirror, response: &mut ListDocumentsResponse) {
+fn restore_list(
+    mirror: &Mirror,
+    request: &ListDocumentsRequest,
+    response: &mut ListDocumentsResponse,
+) {
     response
         .documents
         .iter_mut()
-        .for_each(|document| restore_document(mirror, document));
+        .for_each(|document| restore_document(mirror, request, document));
 }
 
-fn restore_batch_get(mirror: &Mirror, response: &mut BatchGetDocumentsResponse) {
+fn restore_batch_get(
+    mirror: &Mirror,
+    request: &BatchGetDocumentsRequest,
+    response: &mut BatchGetDocumentsResponse,
+) {
     if let Some(batch_get_documents_response::Result::Found(document)) = &mut response.result {
-        restore_document(mirror, document);
+        restore_document(mirror, request, document);
     }
 }
 
-fn restore_query(mirror: &Mirror, response: &mut RunQueryResponse) {
+fn restore_query(mirror: &Mirror, request: &RunQueryRequest, response: &mut RunQueryResponse) {
     if let Some(document) = &mut response.document {
-        restore_document(mirror, document);
+        restore_document(mirror, request, document);
     }
 }
 
@@ -681,7 +778,7 @@ impl Firestore for FirestoreShadow {
         request: Request<UpdateDocumentRequest>,
     ) -> Result<Response<Document>, Status> {
         mirror_unary!(self, update_document, rpc!("UpdateDocument"), request,
-            rewrite: rewrite_update, learn: learn_document, restore: restore_document,
+            rewrite: rewrite_update, learn: learn_update, restore: restore_document,
             view: document)
     }
 
@@ -690,7 +787,7 @@ impl Firestore for FirestoreShadow {
         request: Request<DeleteDocumentRequest>,
     ) -> Result<Response<()>, Status> {
         mirror_unary!(self, delete_document, rpc!("DeleteDocument"), request,
-            rewrite: rewrite_delete, learn: nothing_to_learn, view: nothing)
+            rewrite: rewrite_delete, learn: learn_delete, view: nothing)
     }
 
     type BatchGetDocumentsStream = BoxStream<BatchGetDocumentsResponse>;
@@ -822,7 +919,7 @@ impl Firestore for FirestoreShadow {
         request: Request<CreateDocumentRequest>,
     ) -> Result<Response<Document>, Status> {
         mirror_unary!(self, create_document, rpc!("CreateDocument"), request,
-            rewrite: as_is, follow: follow_create, learn: learn_document,
+            rewrite: as_is, follow: follow_create, learn: learn_create,
             restore: restore_document, view: document)
     }
 }

@@ -185,13 +185,19 @@ would make every later call that uses it diverge.
   shadow's own stamp for that document.
 - **Server timestamps in later reads.** When a write's `serverTimestamp`
   transform returns a time on each side, the proxy pairs the two for that
-  document or entity. A later read of the document has the shadow's time
-  swapped for the primary's before the answers are compared, at any depth in
-  its fields. The shadow still stores its own time; only the comparison
-  treats the two as one.
+  field of that document or entity. A later read has the shadow's time in
+  that field swapped for the primary's before the answers are compared, as
+  long as the field still holds it. A later write that replaces the field
+  (through its mask, by replacing or deleting the whole document or entity,
+  or with another transform) drops the pairing, so a timestamp the client
+  writes itself is compared as written. The shadow still stores its own time;
+  only the comparison treats the two as one.
 
-Stamps are paired per document or entity, at most 10,000 of each kind,
-oldest forgotten first. A precondition or server timestamp whose pairing was
+Update times and versions are paired per document or entity, and server
+timestamps per field, for at most 10,000 documents or entities of each kind,
+oldest forgotten first. Datastore entities are told apart by project,
+database, namespace and key path; a key that leaves its project or database
+unset takes the request's. A precondition or server timestamp whose pairing was
 forgotten, or never seen (a document seeded on both sides and not read
 through the proxy since), reaches the comparison unchanged and diverges.
 

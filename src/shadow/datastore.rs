@@ -109,6 +109,7 @@ fn rewrite_begin(mirror: &Mirror, request: &mut BeginTransactionRequest) {
 
 fn rewrite_commit(mirror: &Mirror, request: &mut CommitRequest) {
     use commit_request::TransactionSelector;
+    let (project, database) = (request.project_id.clone(), request.database_id.clone());
     match &mut request.transaction_selector {
         Some(TransactionSelector::Transaction(id)) => mirror.transactions.translate(id),
         Some(TransactionSelector::SingleUseTransaction(options)) => {
@@ -119,14 +120,19 @@ fn rewrite_commit(mirror: &Mirror, request: &mut CommitRequest) {
     request
         .mutations
         .iter_mut()
-        .for_each(|mutation| rewrite_conflict_detection(mirror, mutation));
+        .for_each(|mutation| rewrite_conflict_detection(mirror, &project, &database, mutation));
 }
 
 /// A base version or update time the client copied from a primary answer,
 /// swapped for the shadow's own for that entity.
-fn rewrite_conflict_detection(mirror: &Mirror, mutation: &mut Mutation) {
+fn rewrite_conflict_detection(
+    mirror: &Mirror,
+    project: &str,
+    database: &str,
+    mutation: &mut Mutation,
+) {
     use mutation::ConflictDetectionStrategy;
-    let Some(scope) = mutated_key(mutation).map(entity_scope) else {
+    let Some(scope) = mutated_key(mutation).map(|key| entity_scope(key, project, database)) else {
         return;
     };
     match &mut mutation.conflict_detection_strategy {
@@ -178,15 +184,38 @@ fn mutated_key(mutation: &Mutation) -> Option<&Key> {
     }
 }
 
-/// What a stamp is paired under: the entity's namespace and path. The project
-/// and database are left out, because a client may leave them unset in a
-/// request while the answer fills them in.
-fn entity_scope(key: &Key) -> String {
-    let namespace = key
-        .partition_id
-        .as_ref()
-        .map_or("", |partition| partition.namespace_id.as_str());
-    format!("{namespace}/{:?}", key.path)
+/// What a stamp is paired under: the entity's project, database, namespace and
+/// path. A client may leave a key's project and database unset in a request
+/// while the answer fills them in, so an unset one is the request's.
+fn entity_scope(key: &Key, project: &str, database: &str) -> String {
+    let partition = key.partition_id.clone().unwrap_or_default();
+    let or_request = |set: String, request: &str| {
+        if set.is_empty() {
+            request.to_string()
+        } else {
+            set
+        }
+    };
+    let project = or_request(partition.project_id, project);
+    let database = or_request(partition.database_id, database);
+    format!("{:?}", (project, database, partition.namespace_id, &key.path))
+}
+
+/// A property path's names, outermost first: dots separate them, and a
+/// backslash makes the character after it part of the name.
+fn property_path(text: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut name = String::new();
+    let mut characters = text.chars();
+    while let Some(character) = characters.next() {
+        match character {
+            '.' => names.push(std::mem::take(&mut name)),
+            '\\' => name.extend(characters.next()),
+            character => name.push(character),
+        }
+    }
+    names.push(name);
+    names
 }
 
 fn rewrite_rollback(mirror: &Mirror, request: &mut RollbackRequest) {
@@ -198,7 +227,7 @@ fn rewrite_rollback(mirror: &Mirror, request: &mut RollbackRequest) {
 
 fn learn_lookup(
     mirror: &Mirror,
-    _: &LookupRequest,
+    request: &LookupRequest,
     primary: Result<&LookupResponse, &Status>,
     shadow: Result<&LookupResponse, &Status>,
 ) {
@@ -206,13 +235,14 @@ fn learn_lookup(
         mirror
             .transactions
             .learn(&primary.transaction, &shadow.transaction);
-        learn_update_times(mirror, &primary.found, &shadow.found);
+        let request = (request.project_id.as_str(), request.database_id.as_str());
+        learn_update_times(mirror, request, &primary.found, &shadow.found);
     }
 }
 
 fn learn_query(
     mirror: &Mirror,
-    _: &RunQueryRequest,
+    request: &RunQueryRequest,
     primary: Result<&RunQueryResponse, &Status>,
     shadow: Result<&RunQueryResponse, &Status>,
 ) {
@@ -236,7 +266,9 @@ fn learn_query(
         for (primary, shadow) in primary.entity_results.iter().zip(&shadow.entity_results) {
             mirror.cursors.learn(&primary.cursor, &shadow.cursor);
         }
-        learn_update_times(mirror, &primary.entity_results, &shadow.entity_results);
+        let request = (request.project_id.as_str(), request.database_id.as_str());
+        let (primary, shadow) = (&primary.entity_results, &shadow.entity_results);
+        learn_update_times(mirror, request, primary, shadow);
     }
 }
 
@@ -281,30 +313,65 @@ fn learn_commit(
         let Some(key) = primary.key.as_ref().or_else(|| mutated_key(mutation)) else {
             continue;
         };
-        let scope = entity_scope(key);
+        let scope = entity_scope(key, &request.project_id, &request.database_id);
         learn_stamps(
             mirror,
             &scope,
             (primary.version, primary.update_time.as_ref()),
             (shadow.version, shadow.update_time.as_ref()),
         );
-        let transformed = primary.transform_results.iter().zip(&shadow.transform_results);
-        for (primary, shadow) in transformed {
+        // A mutation that met a conflict left the entity as it was.
+        if primary.conflict_detected {
+            continue;
+        }
+        forget_written(mirror, &scope, mutation);
+        // Transform results line up with the transforms by position.
+        let transformed = mutation
+            .property_transforms
+            .iter()
+            .zip(&primary.transform_results)
+            .zip(&shadow.transform_results);
+        for ((transform, primary), shadow) in transformed {
+            let path = property_path(&transform.property);
+            // Whatever the transform stored replaced the property.
+            mirror.server_times.forget(&scope, &path);
             if let (
                 Some(ValueType::TimestampValue(primary)),
                 Some(ValueType::TimestampValue(shadow)),
             ) = (&primary.value_type, &shadow.value_type)
             {
-                // Looked up from the shadow's side when a read is compared.
-                mirror.server_times.learn_time(&scope, shadow, primary);
+                mirror.server_times.learn(&scope, &path, shadow, primary);
             }
         }
     }
 }
 
+/// Forget the server times a mutation replaces: the properties its mask names,
+/// or every property when it writes or deletes the whole entity.
+fn forget_written(mirror: &Mirror, scope: &str, mutation: &Mutation) {
+    match (&mutation.operation, &mutation.property_mask) {
+        (Some(mutation::Operation::Delete(_)), _) | (_, None) => {
+            mirror.server_times.forget_all(scope)
+        }
+        (_, Some(mask)) => mask
+            .paths
+            .iter()
+            .for_each(|path| mirror.server_times.forget(scope, &property_path(path))),
+    }
+}
+
 /// Pair each entity's version and update time on both sides, matched by key.
-fn learn_update_times(mirror: &Mirror, primary: &[EntityResult], shadow: &[EntityResult]) {
-    let scoped = |result: &EntityResult| Some(entity_scope(result.entity.as_ref()?.key.as_ref()?));
+/// `request` is the project and database the call named.
+fn learn_update_times(
+    mirror: &Mirror,
+    (project, database): (&str, &str),
+    primary: &[EntityResult],
+    shadow: &[EntityResult],
+) {
+    let scoped = |result: &EntityResult| {
+        let key = result.entity.as_ref()?.key.as_ref()?;
+        Some(entity_scope(key, project, database))
+    };
     let shadow: HashMap<String, &EntityResult> = shadow
         .iter()
         .filter_map(|result| Some((scoped(result)?, result)))
@@ -342,47 +409,56 @@ fn learn_stamps(
 // Restoring: the shadow's own server-set timestamps in its answer, swapped for
 // the primary's before the two are compared.
 
-fn restore_lookup(mirror: &Mirror, response: &mut LookupResponse) {
+fn restore_lookup(mirror: &Mirror, request: &LookupRequest, response: &mut LookupResponse) {
+    let request = (request.project_id.as_str(), request.database_id.as_str());
     response
         .found
         .iter_mut()
-        .for_each(|result| restore_result(mirror, result));
+        .for_each(|result| restore_result(mirror, request, result));
 }
 
-fn restore_query(mirror: &Mirror, response: &mut RunQueryResponse) {
+fn restore_query(mirror: &Mirror, request: &RunQueryRequest, response: &mut RunQueryResponse) {
+    let request = (request.project_id.as_str(), request.database_id.as_str());
     if let Some(batch) = &mut response.batch {
         batch
             .entity_results
             .iter_mut()
-            .for_each(|result| restore_result(mirror, result));
+            .for_each(|result| restore_result(mirror, request, result));
     }
 }
 
-fn restore_result(mirror: &Mirror, result: &mut EntityResult) {
+fn restore_result(mirror: &Mirror, (project, database): (&str, &str), result: &mut EntityResult) {
     let Some(entity) = &mut result.entity else {
         return;
     };
-    let Some(scope) = entity.key.as_ref().map(entity_scope) else {
+    let Some(scope) = entity
+        .key
+        .as_ref()
+        .map(|key| entity_scope(key, project, database))
+    else {
         return;
     };
-    entity
-        .properties
-        .values_mut()
-        .for_each(|value| restore_value(mirror, &scope, value));
+    restore_properties(mirror, &scope, &mut Vec::new(), &mut entity.properties);
 }
 
-fn restore_value(mirror: &Mirror, scope: &str, value: &mut Value) {
-    match &mut value.value_type {
-        Some(ValueType::TimestampValue(time)) => mirror.server_times.translate_time(scope, time),
-        Some(ValueType::ArrayValue(array)) => array
-            .values
-            .iter_mut()
-            .for_each(|value| restore_value(mirror, scope, value)),
-        Some(ValueType::EntityValue(entity)) => entity
-            .properties
-            .values_mut()
-            .for_each(|value| restore_value(mirror, scope, value)),
-        _ => {}
+/// Only entity values are walked into: a property path never addresses an
+/// array element, so no transform stores a server time inside one.
+fn restore_properties(
+    mirror: &Mirror,
+    scope: &str,
+    path: &mut Vec<String>,
+    properties: &mut HashMap<String, Value>,
+) {
+    for (name, value) in properties {
+        path.push(name.clone());
+        match &mut value.value_type {
+            Some(ValueType::TimestampValue(time)) => mirror.server_times.restore(scope, path, time),
+            Some(ValueType::EntityValue(entity)) => {
+                restore_properties(mirror, scope, path, &mut entity.properties)
+            }
+            _ => {}
+        }
+        path.pop();
     }
 }
 
@@ -654,6 +730,32 @@ mod tests {
                 id_type: Some(id),
             }],
         }
+    }
+
+    #[test]
+    fn a_scope_tells_projects_and_databases_apart() {
+        use crate::protos::google::datastore::v1::PartitionId;
+        let in_partition = |project: &str, database: &str| Key {
+            partition_id: Some(PartitionId {
+                project_id: project.into(),
+                database_id: database.into(),
+                ..Default::default()
+            }),
+            ..key("Task", IdType::Name("a".into()))
+        };
+        let scope = |key: &Key| entity_scope(key, "p", "");
+        assert_ne!(scope(&in_partition("p", "")), scope(&in_partition("p", "other")));
+        assert_ne!(scope(&in_partition("p", "")), scope(&in_partition("q", "")));
+        // A key the client left unset is the request's project and database.
+        assert_eq!(scope(&key("Task", IdType::Name("a".into()))), scope(&in_partition("p", "")));
+    }
+
+    #[test]
+    fn property_paths_split_on_unescaped_dots() {
+        assert_eq!(property_path("a"), ["a"]);
+        assert_eq!(property_path("a.b"), ["a", "b"]);
+        assert_eq!(property_path(r"a\.b.c"), ["a.b", "c"]);
+        assert_eq!(property_path(r"a\\.b"), [r"a\", "b"]);
     }
 
     #[test]

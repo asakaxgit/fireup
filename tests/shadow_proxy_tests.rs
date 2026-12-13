@@ -1043,6 +1043,49 @@ async fn a_server_timestamp_reads_back_equal_on_both_sides() {
 }
 
 #[tokio::test]
+async fn a_server_time_is_restored_per_field_until_a_write_replaces_it() {
+    let rig = Rig::start_with_shadow_delay(Duration::from_millis(20)).await;
+    let mut client = rig.firestore().await;
+    let get = GetDocumentRequest {
+        name: format!("{ROOT}/users/fay"),
+        ..Default::default()
+    };
+
+    // A server time inside a map.
+    let mut stamped = put("fay", "Fay");
+    stamped.update_transforms = vec![FieldTransform {
+        field_path: "meta.seen".to_string(),
+        transform_type: Some(field_transform::TransformType::SetToServerValue(
+            field_transform::ServerValue::RequestTime as i32,
+        )),
+    }];
+    commit(&mut client, vec![stamped]).await;
+    client.get_document(get.clone()).await.expect("get");
+    rig.assert_no_divergence().await;
+
+    // The client sets the field to the very time the shadow stamped. That is
+    // an ordinary value now, stored equal on both sides, and no longer the
+    // server's to swap.
+    let shadow_meta = firestore_at(rig.shadow.addr)
+        .await
+        .get_document(get.clone())
+        .await
+        .expect("get from the shadow")
+        .into_inner()
+        .fields["meta"]
+        .clone();
+    let mut overwrite = put("fay", "Fay");
+    if let Some(Operation::Update(document)) = &mut overwrite.operation {
+        document.fields.insert("meta".to_string(), shadow_meta);
+    }
+    commit(&mut client, vec![overwrite]).await;
+    client.get_document(get).await.expect("get");
+
+    rig.assert_no_divergence().await;
+    rig.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_document_created_without_an_id_gets_the_primarys_id_on_the_shadow() {
     let rig = Rig::start().await;
     let mut client = rig.firestore().await;

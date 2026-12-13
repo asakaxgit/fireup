@@ -95,7 +95,7 @@ macro_rules! mirror_unary {
                     shadow.as_ref().map(tonic::Response::get_ref),
                 );
                 $(if let Ok(answer) = &mut shadow {
-                    $restore(&*mirror, answer.get_mut());
+                    $restore(&*mirror, &message, answer.get_mut());
                 })?
                 mirror.compare(
                     $method,
@@ -155,7 +155,7 @@ macro_rules! mirror_streaming {
                 );
                 $(if let Ok(collected) = &mut shadow {
                     for item in &mut collected.items {
-                        $restore(&*mirror, item);
+                        $restore(&*mirror, &message, item);
                     }
                 })?
                 mirror.compare(
@@ -200,7 +200,7 @@ use tracing::{debug, info, warn};
 pub use datastore::DatastoreShadow;
 pub use firestore::FirestoreShadow;
 pub use report::{Divergence, Report, Summary};
-pub use tokens::{Correspondence, Stamps};
+pub use tokens::{Correspondence, ServerTimes, Stamps};
 pub use upstream::Upstream;
 
 use crate::protos::google::datastore::v1::datastore_server::DatastoreServer;
@@ -292,9 +292,9 @@ pub(crate) struct Mirror {
     /// The shadow's update time or version for the primary's, per document or
     /// entity, for preconditions the client copied from a primary answer.
     update_times: Stamps,
-    /// The primary's `serverTimestamp` value for the shadow's, per document or
-    /// entity, so a later read of a server-set field compares equal.
-    server_times: Stamps,
+    /// The primary's `serverTimestamp` value for the shadow's, per field, so a
+    /// later read of a server-set field compares equal.
+    server_times: ServerTimes,
 }
 
 impl Mirror {
@@ -666,7 +666,7 @@ pub async fn spawn(config: ShadowConfig) -> Result<RunningShadow> {
         page_tokens: Correspondence::default(),
         cursors: Correspondence::default(),
         update_times: Stamps::default(),
-        server_times: Stamps::default(),
+        server_times: ServerTimes::default(),
     });
 
     let listener = TcpListener::bind(config.addr)

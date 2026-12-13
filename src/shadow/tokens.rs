@@ -82,8 +82,8 @@ impl Correspondence {
 /// Which time or version one side stamped for the same write, scoped to the
 /// document or entity it belongs to.
 ///
-/// Each backend stamps an update time, a version, or a `serverTimestamp` from
-/// its own clock, so the same write gets a different stamp on each side.
+/// Each backend stamps an update time or a version from its own clock, so the
+/// same write gets a different stamp on each side.
 /// Pairing is one way: from the side the stamp is looked up on to the side it
 /// is wanted on. The scope keeps two documents written by different commits
 /// apart even when one side happened to give them the same time.
@@ -121,6 +121,79 @@ impl Stamps {
         self.pairs.translate(&mut key);
         if let Ok(stamp) = key[key.len() - 8..].try_into() {
             *version = i64::from_be_bytes(stamp);
+        }
+    }
+}
+
+/// Which `serverTimestamp` each side stored in a field, per field.
+///
+/// Each backend stamps a server timestamp from its own clock, so a later read
+/// of the field differs although both stored what the write asked for. The
+/// pairing is kept per field rather than per stamp: two writes to one document
+/// can get the same time on one side and different times on the other, and a
+/// field the client later sets to an ordinary timestamp is no longer the
+/// server's. A write that replaces a field forgets its pairing.
+#[derive(Debug, Default)]
+pub struct ServerTimes {
+    inner: Mutex<Fields>,
+}
+
+#[derive(Debug, Default)]
+struct Fields {
+    /// Per document or entity, per field path: the shadow's stamp and the
+    /// primary's.
+    stored: HashMap<String, HashMap<Vec<String>, (Timestamp, Timestamp)>>,
+    /// Scopes in the order they were first learned, oldest first.
+    order: VecDeque<String>,
+}
+
+impl ServerTimes {
+    /// Remember that the field `path` of `scope` holds `shadow` on the shadow
+    /// and `primary` on the primary.
+    pub fn learn(&self, scope: &str, path: &[String], shadow: &Timestamp, primary: &Timestamp) {
+        let mut fields = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !fields.stored.contains_key(scope) {
+            fields.order.push_back(scope.to_string());
+        }
+        fields
+            .stored
+            .entry(scope.to_string())
+            .or_default()
+            .insert(path.to_vec(), (shadow.clone(), primary.clone()));
+        while fields.order.len() > RETAINED_PAIRS {
+            if let Some(oldest) = fields.order.pop_front() {
+                fields.stored.remove(&oldest);
+            }
+        }
+    }
+
+    /// Forget the field `path` of `scope`, every field inside it, and every
+    /// field it is inside: writing any of them replaces the value at `path`.
+    pub fn forget(&self, scope: &str, path: &[String]) {
+        let mut fields = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(stored) = fields.stored.get_mut(scope) {
+            stored.retain(|field, _| !field.starts_with(path) && !path.starts_with(field));
+        }
+    }
+
+    /// Forget every field of `scope`, for a write that replaces all of them.
+    pub fn forget_all(&self, scope: &str) {
+        let mut fields = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(stored) = fields.stored.get_mut(scope) {
+            stored.clear();
+        }
+    }
+
+    /// Swap `time`, read from the field `path` of `scope` on the shadow, for
+    /// the primary's, if the field still holds the server timestamp it was
+    /// paired for.
+    pub fn restore(&self, scope: &str, path: &[String], time: &mut Timestamp) {
+        let fields = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let paired = fields.stored.get(scope).and_then(|stored| stored.get(path));
+        if let Some((shadow, primary)) = paired {
+            if shadow == time {
+                time.clone_from(primary);
+            }
         }
     }
 }
@@ -226,5 +299,54 @@ mod tests {
         let mut unknown = 2;
         stamps.translate_version("Task/a", &mut unknown);
         assert_eq!(unknown, 2);
+    }
+
+    fn path(segments: &[&str]) -> Vec<String> {
+        segments.iter().map(|segment| segment.to_string()).collect()
+    }
+
+    #[test]
+    fn server_times_are_paired_per_field() {
+        let at = |seconds| Timestamp { seconds, nanos: 0 };
+        let times = ServerTimes::default();
+        // Two writes the shadow stamped in the same millisecond and the
+        // primary did not.
+        times.learn("docs/a", &path(&["first"]), &at(5), &at(1));
+        times.learn("docs/a", &path(&["second"]), &at(5), &at(2));
+
+        let mut first = at(5);
+        times.restore("docs/a", &path(&["first"]), &mut first);
+        assert_eq!(first, at(1));
+        let mut second = at(5);
+        times.restore("docs/a", &path(&["second"]), &mut second);
+        assert_eq!(second, at(2));
+
+        let mut other_field = at(5);
+        times.restore("docs/a", &path(&["third"]), &mut other_field);
+        assert_eq!(other_field, at(5), "a field no transform set is left alone");
+        let mut other_value = at(6);
+        times.restore("docs/a", &path(&["first"]), &mut other_value);
+        assert_eq!(other_value, at(6), "a value the transform did not store is left alone");
+    }
+
+    #[test]
+    fn writing_a_field_or_its_parent_forgets_its_server_time() {
+        let at = |seconds| Timestamp { seconds, nanos: 0 };
+        let times = ServerTimes::default();
+        times.learn("docs/a", &path(&["m", "at"]), &at(5), &at(1));
+        times.learn("docs/a", &path(&["kept"]), &at(5), &at(1));
+
+        times.forget("docs/a", &path(&["m"]));
+        let mut nested = at(5);
+        times.restore("docs/a", &path(&["m", "at"]), &mut nested);
+        assert_eq!(nested, at(5));
+        let mut kept = at(5);
+        times.restore("docs/a", &path(&["kept"]), &mut kept);
+        assert_eq!(kept, at(1));
+
+        times.forget_all("docs/a");
+        let mut kept = at(5);
+        times.restore("docs/a", &path(&["kept"]), &mut kept);
+        assert_eq!(kept, at(5));
     }
 }
