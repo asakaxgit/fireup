@@ -984,7 +984,9 @@ async fn an_update_time_precondition_from_the_primary_holds_on_the_shadow() {
                 ..Default::default()
             }),
             current_document: Some(Precondition {
-                condition_type: read.update_time.map(precondition::ConditionType::UpdateTime),
+                condition_type: read
+                    .update_time
+                    .map(precondition::ConditionType::UpdateTime),
             }),
             ..Default::default()
         })
@@ -1051,10 +1053,11 @@ async fn a_server_time_is_restored_per_field_until_a_write_replaces_it() {
         ..Default::default()
     };
 
-    // A server time inside a map.
+    // `fireup local` serves transforms of top-level fields only; unit tests
+    // cover a server time inside a map.
     let mut stamped = put("fay", "Fay");
     stamped.update_transforms = vec![FieldTransform {
-        field_path: "meta.seen".to_string(),
+        field_path: "seen".to_string(),
         transform_type: Some(field_transform::TransformType::SetToServerValue(
             field_transform::ServerValue::RequestTime as i32,
         )),
@@ -1066,17 +1069,17 @@ async fn a_server_time_is_restored_per_field_until_a_write_replaces_it() {
     // The client sets the field to the very time the shadow stamped. That is
     // an ordinary value now, stored equal on both sides, and no longer the
     // server's to swap.
-    let shadow_meta = firestore_at(rig.shadow.addr)
+    let shadow_seen = firestore_at(rig.shadow.addr)
         .await
         .get_document(get.clone())
         .await
         .expect("get from the shadow")
         .into_inner()
-        .fields["meta"]
+        .fields["seen"]
         .clone();
     let mut overwrite = put("fay", "Fay");
     if let Some(Operation::Update(document)) = &mut overwrite.operation {
-        document.fields.insert("meta".to_string(), shadow_meta);
+        document.fields.insert("seen".to_string(), shadow_seen);
     }
     commit(&mut client, vec![overwrite]).await;
     client.get_document(get).await.expect("get");

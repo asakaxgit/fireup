@@ -198,7 +198,10 @@ fn entity_scope(key: &Key, project: &str, database: &str) -> String {
     };
     let project = or_request(partition.project_id, project);
     let database = or_request(partition.database_id, database);
-    format!("{:?}", (project, database, partition.namespace_id, &key.path))
+    format!(
+        "{:?}",
+        (project, database, partition.namespace_id, &key.path)
+    )
 }
 
 /// A property path's names, outermost first: dots separate them, and a
@@ -307,7 +310,10 @@ fn learn_commit(
     let (Ok(primary), Ok(shadow)) = (primary, shadow) else {
         return;
     };
-    let results = primary.mutation_results.iter().zip(&shadow.mutation_results);
+    let results = primary
+        .mutation_results
+        .iter()
+        .zip(&shadow.mutation_results);
     for (mutation, (primary, shadow)) in request.mutations.iter().zip(results) {
         // An allocated key is only in the answer.
         let Some(key) = primary.key.as_ref().or_else(|| mutated_key(mutation)) else {
@@ -744,10 +750,16 @@ mod tests {
             ..key("Task", IdType::Name("a".into()))
         };
         let scope = |key: &Key| entity_scope(key, "p", "");
-        assert_ne!(scope(&in_partition("p", "")), scope(&in_partition("p", "other")));
+        assert_ne!(
+            scope(&in_partition("p", "")),
+            scope(&in_partition("p", "other"))
+        );
         assert_ne!(scope(&in_partition("p", "")), scope(&in_partition("q", "")));
         // A key the client left unset is the request's project and database.
-        assert_eq!(scope(&key("Task", IdType::Name("a".into()))), scope(&in_partition("p", "")));
+        assert_eq!(
+            scope(&key("Task", IdType::Name("a".into()))),
+            scope(&in_partition("p", ""))
+        );
     }
 
     #[test]
@@ -864,5 +876,379 @@ mod tests {
             looked_up(&response(["a", "bb"])),
             looked_up(&response(["bb", "a"]))
         );
+    }
+
+    // What the mirror learns from both answers, and what it then rewrites in
+    // the shadow's requests and restores in its answers.
+
+    const PROJECT: &str = "p";
+
+    fn task() -> Key {
+        key("Task", IdType::Name("a".into()))
+    }
+
+    fn time(seconds: i64) -> Value {
+        Value {
+            value_type: Some(ValueType::TimestampValue(Timestamp { seconds, nanos: 0 })),
+            ..Default::default()
+        }
+    }
+
+    fn nested(property: &str, value: Value) -> Value {
+        Value {
+            value_type: Some(ValueType::EntityValue(Entity {
+                properties: HashMap::from([(property.to_string(), value)]),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    /// An update of no properties that sets `property` to the server's time.
+    fn stamp(property: &str) -> Mutation {
+        use crate::protos::google::datastore::v1::{
+            property_transform, PropertyMask, PropertyTransform,
+        };
+        Mutation {
+            operation: Some(mutation::Operation::Update(Entity {
+                key: Some(task()),
+                ..Default::default()
+            })),
+            property_mask: Some(PropertyMask::default()),
+            property_transforms: vec![PropertyTransform {
+                property: property.into(),
+                transform_type: Some(property_transform::TransformType::SetToServerValue(
+                    property_transform::ServerValue::RequestTime as i32,
+                )),
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// An upsert through `mask`, or of the whole entity without one.
+    fn put(mask: Option<&[&str]>) -> Mutation {
+        use crate::protos::google::datastore::v1::PropertyMask;
+        Mutation {
+            operation: Some(mutation::Operation::Upsert(Entity {
+                key: Some(task()),
+                ..Default::default()
+            })),
+            property_mask: mask.map(|paths| PropertyMask {
+                paths: paths.iter().map(|path| path.to_string()).collect(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn written(version: i64, transformed: &[i64]) -> MutationResult {
+        MutationResult {
+            version,
+            transform_results: transformed.iter().copied().map(time).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn commit(
+        mirror: &Mirror,
+        mutations: Vec<Mutation>,
+        primary: Vec<MutationResult>,
+        shadow: Vec<MutationResult>,
+    ) {
+        let request = CommitRequest {
+            project_id: PROJECT.into(),
+            mutations,
+            ..Default::default()
+        };
+        let response = |mutation_results| CommitResponse {
+            mutation_results,
+            ..Default::default()
+        };
+        learn_commit(
+            mirror,
+            &request,
+            Ok(&response(primary)),
+            Ok(&response(shadow)),
+        );
+    }
+
+    /// The property `property` of the entity, as the shadow's lookup answer
+    /// reads once restored, when the shadow stored `value` there.
+    fn restored(mirror: &Mirror, property: &str, value: Value) -> Value {
+        let request = LookupRequest {
+            project_id: PROJECT.into(),
+            ..Default::default()
+        };
+        let mut response = LookupResponse {
+            found: vec![EntityResult {
+                entity: Some(Entity {
+                    key: Some(task()),
+                    properties: HashMap::from([(property.to_string(), value)]),
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        restore_lookup(mirror, &request, &mut response);
+        let entity = response.found.remove(0).entity.expect("the entity");
+        entity.properties[property].clone()
+    }
+
+    #[tokio::test]
+    async fn a_server_time_is_restored_only_in_the_property_it_was_stamped_in() {
+        let mirror = Mirror::unconnected();
+        commit(
+            &mirror,
+            vec![stamp("meta.seen")],
+            vec![written(1, &[100])],
+            vec![written(2, &[200])],
+        );
+
+        let seen = |value| nested("seen", value);
+        assert_eq!(restored(&mirror, "meta", seen(time(200))), seen(time(100)));
+        assert_eq!(restored(&mirror, "seen", time(200)), time(200));
+        assert_eq!(restored(&mirror, "meta", seen(time(201))), seen(time(201)));
+
+        // A mask naming another property keeps it; one naming it replaces it.
+        commit(
+            &mirror,
+            vec![put(Some(&["name"]))],
+            vec![written(3, &[])],
+            vec![written(4, &[])],
+        );
+        assert_eq!(restored(&mirror, "meta", seen(time(200))), seen(time(100)));
+        commit(
+            &mirror,
+            vec![put(Some(&["meta"]))],
+            vec![written(5, &[])],
+            vec![written(6, &[])],
+        );
+        assert_eq!(restored(&mirror, "meta", seen(time(200))), seen(time(200)));
+    }
+
+    #[tokio::test]
+    async fn only_a_write_that_landed_replaces_the_entitys_server_times() {
+        let conflicted = MutationResult {
+            conflict_detected: true,
+            ..written(1, &[])
+        };
+        let delete = Mutation {
+            operation: Some(mutation::Operation::Delete(task())),
+            ..Default::default()
+        };
+        let cases = [
+            (put(None), written(3, &[]), false),
+            (delete, written(3, &[]), false),
+            (put(None), conflicted, true),
+        ];
+        for (mutation, primary, kept) in cases {
+            let mirror = Mirror::unconnected();
+            commit(
+                &mirror,
+                vec![stamp("seen")],
+                vec![written(1, &[100])],
+                vec![written(2, &[200])],
+            );
+            commit(
+                &mirror,
+                vec![mutation],
+                vec![primary],
+                vec![written(4, &[])],
+            );
+            let expected = if kept { time(100) } else { time(200) };
+            assert_eq!(restored(&mirror, "seen", time(200)), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_base_version_or_update_time_is_swapped_for_the_shadows() {
+        use mutation::ConflictDetectionStrategy;
+        let mirror = Mirror::unconnected();
+        let rewritten = |mirror: &Mirror, strategy| {
+            let mut request = CommitRequest {
+                project_id: PROJECT.into(),
+                mutations: vec![Mutation {
+                    conflict_detection_strategy: Some(strategy),
+                    ..put(None)
+                }],
+                ..Default::default()
+            };
+            rewrite_commit(mirror, &mut request);
+            request.mutations.remove(0).conflict_detection_strategy
+        };
+
+        // Learned from a commit's answer.
+        commit(
+            &mirror,
+            vec![put(None)],
+            vec![written(10, &[])],
+            vec![written(20, &[])],
+        );
+        assert_eq!(
+            rewritten(&mirror, ConflictDetectionStrategy::BaseVersion(10)),
+            Some(ConflictDetectionStrategy::BaseVersion(20))
+        );
+
+        // And from a lookup, time and all.
+        let found = |version, seconds| LookupResponse {
+            found: vec![EntityResult {
+                entity: Some(Entity {
+                    key: Some(task()),
+                    ..Default::default()
+                }),
+                version,
+                update_time: Some(Timestamp { seconds, nanos: 0 }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let request = LookupRequest {
+            project_id: PROJECT.into(),
+            ..Default::default()
+        };
+        learn_lookup(&mirror, &request, Ok(&found(30, 3)), Ok(&found(40, 4)));
+        assert_eq!(
+            rewritten(&mirror, ConflictDetectionStrategy::BaseVersion(30)),
+            Some(ConflictDetectionStrategy::BaseVersion(40))
+        );
+        assert_eq!(
+            rewritten(
+                &mirror,
+                ConflictDetectionStrategy::UpdateTime(Timestamp {
+                    seconds: 3,
+                    nanos: 0
+                })
+            ),
+            Some(ConflictDetectionStrategy::UpdateTime(Timestamp {
+                seconds: 4,
+                nanos: 0
+            }))
+        );
+        // In another database it is another entity.
+        let mut request = CommitRequest {
+            project_id: PROJECT.into(),
+            database_id: "other".into(),
+            mutations: vec![Mutation {
+                conflict_detection_strategy: Some(ConflictDetectionStrategy::BaseVersion(30)),
+                ..put(None)
+            }],
+            ..Default::default()
+        };
+        rewrite_commit(&mirror, &mut request);
+        assert_eq!(
+            request.mutations[0].conflict_detection_strategy,
+            Some(ConflictDetectionStrategy::BaseVersion(30))
+        );
+    }
+
+    #[test]
+    fn an_incomplete_key_takes_the_id_the_primary_allocated() {
+        let insert = |key: Key| Mutation {
+            operation: Some(mutation::Operation::Insert(Entity {
+                key: Some(key),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let incomplete = Key {
+            partition_id: None,
+            path: vec![PathElement {
+                kind: "Task".into(),
+                id_type: None,
+            }],
+        };
+        let mut request = CommitRequest {
+            mutations: vec![insert(incomplete), insert(task())],
+            ..Default::default()
+        };
+        let allocated = MutationResult {
+            key: Some(key("Task", IdType::Id(7))),
+            ..Default::default()
+        };
+        let response = CommitResponse {
+            mutation_results: vec![allocated.clone(), allocated],
+            ..Default::default()
+        };
+        follow_commit(&mut request, Ok(&response));
+        assert_eq!(request.mutations[0], insert(key("Task", IdType::Id(7))));
+        assert_eq!(request.mutations[1], insert(task()));
+    }
+
+    #[tokio::test]
+    async fn transaction_ids_and_cursors_are_swapped_for_the_shadows() {
+        let mirror = Mirror::unconnected();
+        let began = |transaction: &[u8]| BeginTransactionResponse {
+            transaction: transaction.to_vec(),
+        };
+        learn_begin(
+            &mirror,
+            &BeginTransactionRequest::default(),
+            Ok(&began(b"p")),
+            Ok(&began(b"s")),
+        );
+
+        let mut commit = CommitRequest {
+            transaction_selector: Some(commit_request::TransactionSelector::Transaction(
+                b"p".to_vec(),
+            )),
+            ..Default::default()
+        };
+        rewrite_commit(&mirror, &mut commit);
+        assert_eq!(
+            commit.transaction_selector,
+            Some(commit_request::TransactionSelector::Transaction(
+                b"s".to_vec()
+            ))
+        );
+
+        let in_transaction = || {
+            Some(ReadOptions {
+                consistency_type: Some(read_options::ConsistencyType::Transaction(b"p".to_vec())),
+            })
+        };
+        let mut lookup = LookupRequest {
+            read_options: in_transaction(),
+            ..Default::default()
+        };
+        rewrite_lookup(&mirror, &mut lookup);
+        assert_eq!(
+            lookup
+                .read_options
+                .and_then(|options| options.consistency_type),
+            Some(read_options::ConsistencyType::Transaction(b"s".to_vec()))
+        );
+
+        let batch = |end: &[u8]| RunQueryResponse {
+            batch: Some(QueryResultBatch {
+                end_cursor: end.to_vec(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        learn_query(
+            &mirror,
+            &RunQueryRequest::default(),
+            Ok(&batch(b"end-p")),
+            Ok(&batch(b"end-s")),
+        );
+        let mut query = RunQueryRequest {
+            read_options: in_transaction(),
+            query_type: Some(run_query_request::QueryType::Query(Query {
+                start_cursor: b"end-p".to_vec(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        rewrite_query(&mirror, &mut query);
+        let Some(run_query_request::QueryType::Query(rewritten)) = query.query_type else {
+            panic!("the query changed kind");
+        };
+        assert_eq!(rewritten.start_cursor, b"end-s");
+
+        let mut rollback = RollbackRequest {
+            transaction: b"p".to_vec(),
+            ..Default::default()
+        };
+        rewrite_rollback(&mirror, &mut rollback);
+        assert_eq!(rollback.transaction, b"s");
     }
 }

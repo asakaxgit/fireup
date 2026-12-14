@@ -112,7 +112,8 @@ impl Stamps {
 
     /// [`Stamps::learn_time`] for a Datastore entity version.
     pub fn learn_version(&self, scope: &str, from: i64, to: i64) {
-        self.pairs.learn(&versioned(scope, from), &versioned(scope, to));
+        self.pairs
+            .learn(&versioned(scope, from), &versioned(scope, to));
     }
 
     /// [`Stamps::translate_time`] for a Datastore entity version.
@@ -326,7 +327,11 @@ mod tests {
         assert_eq!(other_field, at(5), "a field no transform set is left alone");
         let mut other_value = at(6);
         times.restore("docs/a", &path(&["first"]), &mut other_value);
-        assert_eq!(other_value, at(6), "a value the transform did not store is left alone");
+        assert_eq!(
+            other_value,
+            at(6),
+            "a value the transform did not store is left alone"
+        );
     }
 
     #[test]

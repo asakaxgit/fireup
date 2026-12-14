@@ -373,6 +373,32 @@ impl Mirror {
     }
 }
 
+#[cfg(test)]
+impl Mirror {
+    /// A mirror whose upstreams are never dialled, for unit tests of what it
+    /// learns from answers and restores in them. Needs a Tokio runtime.
+    pub(crate) fn unconnected() -> Self {
+        let nowhere = || {
+            Upstream::parse("127.0.0.1:1")
+                .and_then(|upstream| upstream.channel())
+                .expect("a lazy channel")
+        };
+        Mirror {
+            primary: nowhere(),
+            shadow: nowhere(),
+            primary_credentials: upstream::PrimaryCredentials::default(),
+            shadow_timeout: DEFAULT_SHADOW_TIMEOUT,
+            report: Arc::new(Report::in_memory()),
+            backlog: Arc::new(Backlog::new(SHADOW_BACKLOG)),
+            transactions: Correspondence::default(),
+            page_tokens: Correspondence::default(),
+            cursors: Correspondence::default(),
+            update_times: Stamps::default(),
+            server_times: ServerTimes::default(),
+        }
+    }
+}
+
 fn describe<V: Debug>(outcome: &Result<V, &Status>) -> String {
     match outcome {
         Ok(view) => format!("{view:?}"),
