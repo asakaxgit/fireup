@@ -1,7 +1,9 @@
 //! The `google.firestore.v1.Firestore` side of the shadow proxy.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use prost_types::Timestamp;
 use tokio_stream::StreamExt;
 use tonic::transport::Channel;
 use tonic::{Request, Response, Status, Streaming};
@@ -9,20 +11,22 @@ use tonic::{Request, Response, Status, Streaming};
 use super::{
     as_is, first_present, nothing_to_learn, present, BoxStream, Mirror, Page, MAX_MESSAGE_SIZE,
 };
+use crate::local::query::FieldPath;
 use crate::protos::google::firestore::v1::firestore_client::FirestoreClient;
 use crate::protos::google::firestore::v1::firestore_server::Firestore;
 use crate::protos::google::firestore::v1::{
     batch_get_documents_request, batch_get_documents_response, execute_pipeline_request,
-    get_document_request, list_documents_request, run_aggregation_query_request, run_query_request,
-    transaction_options, value::ValueType, AggregationResult, BatchGetDocumentsRequest,
-    BatchGetDocumentsResponse, BatchWriteRequest, BatchWriteResponse, BeginTransactionRequest,
-    BeginTransactionResponse, CommitRequest, CommitResponse, CreateDocumentRequest, Cursor,
-    DeleteDocumentRequest, Document, ExecutePipelineRequest, ExecutePipelineResponse,
-    GetDocumentRequest, ListCollectionIdsRequest, ListCollectionIdsResponse, ListDocumentsRequest,
-    ListDocumentsResponse, ListenRequest, ListenResponse, PartitionQueryRequest,
-    PartitionQueryResponse, RollbackRequest, RunAggregationQueryRequest,
-    RunAggregationQueryResponse, RunQueryRequest, RunQueryResponse, TransactionOptions,
-    UpdateDocumentRequest, Value, WriteRequest, WriteResponse, WriteResult,
+    get_document_request, list_documents_request, precondition, run_aggregation_query_request,
+    run_query_request, transaction_options, value::ValueType, write, AggregationResult,
+    BatchGetDocumentsRequest, BatchGetDocumentsResponse, BatchWriteRequest, BatchWriteResponse,
+    BeginTransactionRequest, BeginTransactionResponse, CommitRequest, CommitResponse,
+    CreateDocumentRequest, Cursor, DeleteDocumentRequest, Document, DocumentMask,
+    ExecutePipelineRequest, ExecutePipelineResponse, GetDocumentRequest, ListCollectionIdsRequest,
+    ListCollectionIdsResponse, ListDocumentsRequest, ListDocumentsResponse, ListenRequest,
+    ListenResponse, PartitionQueryRequest, PartitionQueryResponse, Precondition, RollbackRequest,
+    RunAggregationQueryRequest, RunAggregationQueryResponse, RunQueryRequest, RunQueryResponse,
+    TransactionOptions, UpdateDocumentRequest, Value, Write, WriteRequest, WriteResponse,
+    WriteResult,
 };
 
 /// Fully qualified name of a Firestore RPC, as it appears in the report.
@@ -103,6 +107,58 @@ fn rewrite_begin(mirror: &Mirror, request: &mut BeginTransactionRequest) {
 
 fn rewrite_commit(mirror: &Mirror, request: &mut CommitRequest) {
     mirror.transactions.translate(&mut request.transaction);
+    request
+        .writes
+        .iter_mut()
+        .for_each(|write| rewrite_write(mirror, write));
+}
+
+fn rewrite_batch_write(mirror: &Mirror, request: &mut BatchWriteRequest) {
+    request
+        .writes
+        .iter_mut()
+        .for_each(|write| rewrite_write(mirror, write));
+}
+
+fn rewrite_write(mirror: &Mirror, write: &mut Write) {
+    let name = match &write.operation {
+        Some(write::Operation::Update(document)) => &document.name,
+        Some(write::Operation::Delete(name)) => name,
+        Some(write::Operation::Transform(transform)) => &transform.document,
+        None => return,
+    };
+    rewrite_precondition(mirror, name, &mut write.current_document);
+}
+
+fn rewrite_update(mirror: &Mirror, request: &mut UpdateDocumentRequest) {
+    if let Some(document) = &request.document {
+        rewrite_precondition(mirror, &document.name, &mut request.current_document);
+    }
+}
+
+fn rewrite_delete(mirror: &Mirror, request: &mut DeleteDocumentRequest) {
+    rewrite_precondition(mirror, &request.name, &mut request.current_document);
+}
+
+/// An update time the client copied from a primary answer, swapped for the
+/// shadow's own update time of that document.
+fn rewrite_precondition(mirror: &Mirror, name: &str, precondition: &mut Option<Precondition>) {
+    if let Some(Precondition {
+        condition_type: Some(precondition::ConditionType::UpdateTime(time)),
+    }) = precondition
+    {
+        mirror.update_times.translate_time(name, time);
+    }
+}
+
+/// A document created without an id gets the id the primary picked on the
+/// shadow too, so later calls naming it reach the same document on both sides.
+fn follow_create(request: &mut CreateDocumentRequest, primary: Result<&Document, &Status>) {
+    if let (true, Ok(created)) = (request.document_id.is_empty(), primary) {
+        if let Some((_, id)) = created.name.rsplit_once('/') {
+            request.document_id = id.to_string();
+        }
+    }
 }
 
 fn rewrite_rollback(mirror: &Mirror, request: &mut RollbackRequest) {
@@ -149,6 +205,7 @@ fn rewrite_collection_ids(mirror: &Mirror, request: &mut ListCollectionIdsReques
 
 fn learn_begin(
     mirror: &Mirror,
+    _: &BeginTransactionRequest,
     primary: Result<&BeginTransactionResponse, &Status>,
     shadow: Result<&BeginTransactionResponse, &Status>,
 ) {
@@ -161,6 +218,7 @@ fn learn_begin(
 
 fn learn_list(
     mirror: &Mirror,
+    _: &ListDocumentsRequest,
     primary: Result<&ListDocumentsResponse, &Status>,
     shadow: Result<&ListDocumentsResponse, &Status>,
 ) {
@@ -169,11 +227,203 @@ fn learn_list(
             primary.next_page_token.as_bytes(),
             shadow.next_page_token.as_bytes(),
         );
+        learn_update_times(mirror, &primary.documents, &shadow.documents);
     }
+}
+
+/// A document either side answered with: its update time on each side.
+fn learn_document<R>(
+    mirror: &Mirror,
+    _: &R,
+    primary: Result<&Document, &Status>,
+    shadow: Result<&Document, &Status>,
+) {
+    if let (Ok(primary), Ok(shadow)) = (primary, shadow) {
+        learn_update_times(mirror, [primary], [shadow]);
+    }
+}
+
+/// An updated document: the fields the update replaced lose their server
+/// times, and its update time is paired.
+fn learn_update(
+    mirror: &Mirror,
+    request: &UpdateDocumentRequest,
+    primary: Result<&Document, &Status>,
+    shadow: Result<&Document, &Status>,
+) {
+    if let (Ok(primary), Ok(shadow)) = (primary, shadow) {
+        forget_written(mirror, &primary.name, request.update_mask.as_ref());
+        learn_update_times(mirror, [primary], [shadow]);
+    }
+}
+
+/// A created document starts with no server times, even under the name of
+/// one that was deleted.
+fn learn_create(
+    mirror: &Mirror,
+    _: &CreateDocumentRequest,
+    primary: Result<&Document, &Status>,
+    shadow: Result<&Document, &Status>,
+) {
+    if let (Ok(primary), Ok(shadow)) = (primary, shadow) {
+        mirror.server_times.forget_all(&primary.name);
+        learn_update_times(mirror, [primary], [shadow]);
+    }
+}
+
+fn learn_delete(
+    mirror: &Mirror,
+    request: &DeleteDocumentRequest,
+    primary: Result<&(), &Status>,
+    shadow: Result<&(), &Status>,
+) {
+    if let (Ok(_), Ok(_)) = (primary, shadow) {
+        mirror.server_times.forget_all(&request.name);
+    }
+}
+
+/// Pair each document's update time on both sides, matched by name, so a
+/// precondition the client builds from the primary's can be rewritten.
+fn learn_update_times<'a>(
+    mirror: &Mirror,
+    primary: impl IntoIterator<Item = &'a Document>,
+    shadow: impl IntoIterator<Item = &'a Document>,
+) {
+    let shadow: HashMap<&str, &Timestamp> = shadow
+        .into_iter()
+        .filter_map(|document| Some((document.name.as_str(), document.update_time.as_ref()?)))
+        .collect();
+    for document in primary {
+        if let (Some(primary), Some(shadow)) =
+            (&document.update_time, shadow.get(document.name.as_str()))
+        {
+            mirror
+                .update_times
+                .learn_time(&document.name, primary, shadow);
+        }
+    }
+}
+
+fn learn_commit(
+    mirror: &Mirror,
+    request: &CommitRequest,
+    primary: Result<&CommitResponse, &Status>,
+    shadow: Result<&CommitResponse, &Status>,
+) {
+    if let (Ok(primary), Ok(shadow)) = (primary, shadow) {
+        learn_writes(
+            mirror,
+            &request.writes,
+            &primary.write_results,
+            &shadow.write_results,
+            &[],
+        );
+    }
+}
+
+fn learn_batch_write(
+    mirror: &Mirror,
+    request: &BatchWriteRequest,
+    primary: Result<&BatchWriteResponse, &Status>,
+    shadow: Result<&BatchWriteResponse, &Status>,
+) {
+    if let (Ok(primary), Ok(shadow)) = (primary, shadow) {
+        // A write the primary refused changed nothing there.
+        let failed: Vec<bool> = primary
+            .status
+            .iter()
+            .map(|status| status.code != 0)
+            .collect();
+        learn_writes(
+            mirror,
+            &request.writes,
+            &primary.write_results,
+            &shadow.write_results,
+            &failed,
+        );
+    }
+}
+
+/// Each written document's update time, and each `serverTimestamp` a write
+/// stored, on both sides. Results line up with writes by position, and a
+/// write's transform results with its transforms. `failed` marks the writes of
+/// a batch the primary refused; a commit applies all or none.
+fn learn_writes(
+    mirror: &Mirror,
+    writes: &[Write],
+    primary: &[WriteResult],
+    shadow: &[WriteResult],
+    failed: &[bool],
+) {
+    let results = primary.iter().zip(shadow);
+    for (at, (write, (primary, shadow))) in writes.iter().zip(results).enumerate() {
+        if failed.get(at).copied().unwrap_or(false) {
+            continue;
+        }
+        let (name, transforms) = match &write.operation {
+            Some(write::Operation::Update(document)) => {
+                forget_written(mirror, &document.name, write.update_mask.as_ref());
+                (&document.name, &write.update_transforms)
+            }
+            Some(write::Operation::Transform(transform)) => {
+                (&transform.document, &transform.field_transforms)
+            }
+            // A deleted document has no update time to build a precondition
+            // on, and no fields left.
+            Some(write::Operation::Delete(name)) => {
+                mirror.server_times.forget_all(name);
+                continue;
+            }
+            None => continue,
+        };
+        if let (Some(primary), Some(shadow)) = (&primary.update_time, &shadow.update_time) {
+            mirror.update_times.learn_time(name, primary, shadow);
+        }
+        let transformed = transforms
+            .iter()
+            .zip(&primary.transform_results)
+            .zip(&shadow.transform_results);
+        for ((transform, primary), shadow) in transformed {
+            let Some(path) = field_path(&transform.field_path) else {
+                continue;
+            };
+            // Whatever the transform stored replaced the field.
+            mirror.server_times.forget(name, &path);
+            if let (
+                Some(ValueType::TimestampValue(primary)),
+                Some(ValueType::TimestampValue(shadow)),
+            ) = (&primary.value_type, &shadow.value_type)
+            {
+                mirror.server_times.learn(name, &path, shadow, primary);
+            }
+        }
+    }
+}
+
+/// Forget the server times a write replaces: the fields its mask names, or
+/// every field when it has no mask and so replaces the whole document.
+fn forget_written(mirror: &Mirror, name: &str, mask: Option<&DocumentMask>) {
+    match mask {
+        Some(mask) => mask
+            .field_paths
+            .iter()
+            .filter_map(|path| field_path(path))
+            .for_each(|path| mirror.server_times.forget(name, &path)),
+        None => mirror.server_times.forget_all(name),
+    }
+}
+
+/// A field path's segments. A malformed one makes both backends refuse the
+/// write, so it stores nothing to pair.
+fn field_path(text: &str) -> Option<Vec<String>> {
+    FieldPath::parse(text)
+        .ok()
+        .map(|path| path.segments().to_vec())
 }
 
 fn learn_partition(
     mirror: &Mirror,
+    _: &PartitionQueryRequest,
     primary: Result<&PartitionQueryResponse, &Status>,
     shadow: Result<&PartitionQueryResponse, &Status>,
 ) {
@@ -187,6 +437,7 @@ fn learn_partition(
 
 fn learn_collection_ids(
     mirror: &Mirror,
+    _: &ListCollectionIdsRequest,
     primary: Result<&ListCollectionIdsResponse, &Status>,
     shadow: Result<&ListCollectionIdsResponse, &Status>,
 ) {
@@ -200,6 +451,7 @@ fn learn_collection_ids(
 
 fn learn_batch_get(
     mirror: &Mirror,
+    _: &BatchGetDocumentsRequest,
     primary: &[BatchGetDocumentsResponse],
     shadow: &[BatchGetDocumentsResponse],
 ) {
@@ -207,17 +459,38 @@ fn learn_batch_get(
         first_present(primary.iter().map(|r| r.transaction.as_slice())),
         first_present(shadow.iter().map(|r| r.transaction.as_slice())),
     );
+    learn_update_times(mirror, found(primary), found(shadow));
 }
 
-fn learn_query(mirror: &Mirror, primary: &[RunQueryResponse], shadow: &[RunQueryResponse]) {
+fn found(responses: &[BatchGetDocumentsResponse]) -> impl Iterator<Item = &Document> {
+    responses
+        .iter()
+        .filter_map(|response| match &response.result {
+            Some(batch_get_documents_response::Result::Found(document)) => Some(document),
+            _ => None,
+        })
+}
+
+fn learn_query(
+    mirror: &Mirror,
+    _: &RunQueryRequest,
+    primary: &[RunQueryResponse],
+    shadow: &[RunQueryResponse],
+) {
     mirror.transactions.learn(
         first_present(primary.iter().map(|r| r.transaction.as_slice())),
         first_present(shadow.iter().map(|r| r.transaction.as_slice())),
+    );
+    learn_update_times(
+        mirror,
+        primary.iter().filter_map(|r| r.document.as_ref()),
+        shadow.iter().filter_map(|r| r.document.as_ref()),
     );
 }
 
 fn learn_pipeline(
     mirror: &Mirror,
+    _: &ExecutePipelineRequest,
     primary: &[ExecutePipelineResponse],
     shadow: &[ExecutePipelineResponse],
 ) {
@@ -229,6 +502,7 @@ fn learn_pipeline(
 
 fn learn_aggregation(
     mirror: &Mirror,
+    _: &RunAggregationQueryRequest,
     primary: &[RunAggregationQueryResponse],
     shadow: &[RunAggregationQueryResponse],
 ) {
@@ -236,6 +510,61 @@ fn learn_aggregation(
         first_present(primary.iter().map(|r| r.transaction.as_slice())),
         first_present(shadow.iter().map(|r| r.transaction.as_slice())),
     );
+}
+
+// ---------------------------------------------------------------------------
+// Restoring: the shadow's own `serverTimestamp` values in its answer, swapped
+// for the primary's before the two are compared.
+
+fn restore_document<R>(mirror: &Mirror, _: &R, document: &mut Document) {
+    let Document { name, fields, .. } = document;
+    restore_fields(mirror, name, &mut Vec::new(), fields);
+}
+
+/// Only maps are walked into: a field path never addresses an array element,
+/// so no transform stores a server time inside one.
+fn restore_fields(
+    mirror: &Mirror,
+    name: &str,
+    path: &mut Vec<String>,
+    fields: &mut HashMap<String, Value>,
+) {
+    for (field, value) in fields {
+        path.push(field.clone());
+        match &mut value.value_type {
+            Some(ValueType::TimestampValue(time)) => mirror.server_times.restore(name, path, time),
+            Some(ValueType::MapValue(map)) => restore_fields(mirror, name, path, &mut map.fields),
+            _ => {}
+        }
+        path.pop();
+    }
+}
+
+fn restore_list(
+    mirror: &Mirror,
+    request: &ListDocumentsRequest,
+    response: &mut ListDocumentsResponse,
+) {
+    response
+        .documents
+        .iter_mut()
+        .for_each(|document| restore_document(mirror, request, document));
+}
+
+fn restore_batch_get(
+    mirror: &Mirror,
+    request: &BatchGetDocumentsRequest,
+    response: &mut BatchGetDocumentsResponse,
+) {
+    if let Some(batch_get_documents_response::Result::Found(document)) = &mut response.result {
+        restore_document(mirror, request, document);
+    }
+}
+
+fn restore_query(mirror: &Mirror, request: &RunQueryRequest, response: &mut RunQueryResponse) {
+    if let Some(document) = &mut response.document {
+        restore_document(mirror, request, document);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -438,7 +767,7 @@ impl Firestore for FirestoreShadow {
         request: Request<GetDocumentRequest>,
     ) -> Result<Response<Document>, Status> {
         mirror_unary!(self, get_document, rpc!("GetDocument"), request,
-            rewrite: rewrite_get, learn: nothing_to_learn, view: document)
+            rewrite: rewrite_get, learn: learn_document, restore: restore_document, view: document)
     }
 
     async fn list_documents(
@@ -446,7 +775,7 @@ impl Firestore for FirestoreShadow {
         request: Request<ListDocumentsRequest>,
     ) -> Result<Response<ListDocumentsResponse>, Status> {
         mirror_unary!(self, list_documents, rpc!("ListDocuments"), request,
-            rewrite: rewrite_list, learn: learn_list, view: documents_page)
+            rewrite: rewrite_list, learn: learn_list, restore: restore_list, view: documents_page)
     }
 
     async fn update_document(
@@ -454,7 +783,8 @@ impl Firestore for FirestoreShadow {
         request: Request<UpdateDocumentRequest>,
     ) -> Result<Response<Document>, Status> {
         mirror_unary!(self, update_document, rpc!("UpdateDocument"), request,
-            rewrite: as_is, learn: nothing_to_learn, view: document)
+            rewrite: rewrite_update, learn: learn_update, restore: restore_document,
+            view: document)
     }
 
     async fn delete_document(
@@ -462,7 +792,7 @@ impl Firestore for FirestoreShadow {
         request: Request<DeleteDocumentRequest>,
     ) -> Result<Response<()>, Status> {
         mirror_unary!(self, delete_document, rpc!("DeleteDocument"), request,
-            rewrite: as_is, learn: nothing_to_learn, view: nothing)
+            rewrite: rewrite_delete, learn: learn_delete, view: nothing)
     }
 
     type BatchGetDocumentsStream = BoxStream<BatchGetDocumentsResponse>;
@@ -472,7 +802,8 @@ impl Firestore for FirestoreShadow {
         request: Request<BatchGetDocumentsRequest>,
     ) -> Result<Response<Self::BatchGetDocumentsStream>, Status> {
         mirror_streaming!(self, batch_get_documents, rpc!("BatchGetDocuments"), request,
-            rewrite: rewrite_batch_get, learn: learn_batch_get, view: batch_got)
+            rewrite: rewrite_batch_get, learn: learn_batch_get, restore: restore_batch_get,
+            view: batch_got)
     }
 
     async fn begin_transaction(
@@ -488,7 +819,7 @@ impl Firestore for FirestoreShadow {
         request: Request<CommitRequest>,
     ) -> Result<Response<CommitResponse>, Status> {
         mirror_unary!(self, commit, rpc!("Commit"), request,
-            rewrite: rewrite_commit, learn: nothing_to_learn, view: committed)
+            rewrite: rewrite_commit, learn: learn_commit, view: committed)
     }
 
     async fn rollback(&self, request: Request<RollbackRequest>) -> Result<Response<()>, Status> {
@@ -503,7 +834,7 @@ impl Firestore for FirestoreShadow {
         request: Request<RunQueryRequest>,
     ) -> Result<Response<Self::RunQueryStream>, Status> {
         mirror_streaming!(self, run_query, rpc!("RunQuery"), request,
-            rewrite: rewrite_query, learn: learn_query, view: queried)
+            rewrite: rewrite_query, learn: learn_query, restore: restore_query, view: queried)
     }
 
     type ExecutePipelineStream = BoxStream<ExecutePipelineResponse>;
@@ -585,7 +916,7 @@ impl Firestore for FirestoreShadow {
         request: Request<BatchWriteRequest>,
     ) -> Result<Response<BatchWriteResponse>, Status> {
         mirror_unary!(self, batch_write, rpc!("BatchWrite"), request,
-            rewrite: as_is, learn: nothing_to_learn, view: batch_written)
+            rewrite: rewrite_batch_write, learn: learn_batch_write, view: batch_written)
     }
 
     async fn create_document(
@@ -593,7 +924,8 @@ impl Firestore for FirestoreShadow {
         request: Request<CreateDocumentRequest>,
     ) -> Result<Response<Document>, Status> {
         mirror_unary!(self, create_document, rpc!("CreateDocument"), request,
-            rewrite: as_is, learn: nothing_to_learn, view: document)
+            rewrite: as_is, follow: follow_create, learn: learn_create,
+            restore: restore_document, view: document)
     }
 }
 
@@ -601,8 +933,6 @@ impl Firestore for FirestoreShadow {
 mod tests {
     use super::*;
     use crate::protos::google::firestore::v1::{ArrayValue, MapValue};
-    use prost_types::Timestamp;
-    use std::collections::HashMap;
 
     fn timestamp(seconds: i64) -> Option<Timestamp> {
         Some(Timestamp { seconds, nanos: 0 })
@@ -703,5 +1033,410 @@ mod tests {
             batch_got(&[found("a"), found("b")]),
             batch_got(&[found("b"), found("a")])
         );
+    }
+
+    // What the mirror learns from both answers, and what it then rewrites in
+    // the shadow's requests and restores in its answers.
+
+    const NAME: &str = "projects/p/databases/(default)/documents/c/d";
+
+    fn time(seconds: i64) -> Value {
+        Value {
+            value_type: Some(ValueType::TimestampValue(Timestamp { seconds, nanos: 0 })),
+        }
+    }
+
+    fn map(fields: [(&str, Value); 1]) -> Value {
+        Value {
+            value_type: Some(ValueType::MapValue(MapValue {
+                fields: fields.map(|(name, value)| (name.to_string(), value)).into(),
+            })),
+        }
+    }
+
+    /// A write of no fields that sets `path` to the server's time.
+    fn stamp(path: &str) -> Write {
+        use crate::protos::google::firestore::v1::document_transform::{
+            field_transform, FieldTransform,
+        };
+        Write {
+            operation: Some(write::Operation::Update(Document {
+                name: NAME.into(),
+                ..Default::default()
+            })),
+            update_mask: Some(DocumentMask::default()),
+            update_transforms: vec![FieldTransform {
+                field_path: path.into(),
+                transform_type: Some(field_transform::TransformType::SetToServerValue(
+                    field_transform::ServerValue::RequestTime as i32,
+                )),
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// A write of `fields` through `mask`, or of the whole document without one.
+    fn put(mask: Option<&[&str]>) -> Write {
+        Write {
+            operation: Some(write::Operation::Update(Document {
+                name: NAME.into(),
+                ..Default::default()
+            })),
+            update_mask: mask.map(|paths| DocumentMask {
+                field_paths: paths.iter().map(|path| path.to_string()).collect(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn written(update: i64, transformed: &[i64]) -> WriteResult {
+        WriteResult {
+            update_time: timestamp(update),
+            transform_results: transformed.iter().copied().map(time).collect(),
+        }
+    }
+
+    /// Commit `writes`, the primary answering with `primary` and the shadow
+    /// with `shadow`.
+    fn commit(
+        mirror: &Mirror,
+        writes: Vec<Write>,
+        primary: Vec<WriteResult>,
+        shadow: Vec<WriteResult>,
+    ) {
+        let response = |write_results| CommitResponse {
+            write_results,
+            ..Default::default()
+        };
+        let request = CommitRequest {
+            writes,
+            ..Default::default()
+        };
+        learn_commit(
+            mirror,
+            &request,
+            Ok(&response(primary)),
+            Ok(&response(shadow)),
+        );
+    }
+
+    /// The field `field` of the document, as the shadow's answer reads once
+    /// restored, when the shadow stored `value` there.
+    fn restored(mirror: &Mirror, field: &str, value: Value) -> Value {
+        let mut document = Document {
+            name: NAME.into(),
+            fields: HashMap::from([(field.to_string(), value)]),
+            ..Default::default()
+        };
+        restore_document(mirror, &(), &mut document);
+        document.fields.remove(field).expect("the field")
+    }
+
+    #[tokio::test]
+    async fn a_server_time_is_restored_only_in_the_field_it_was_stamped_in() {
+        let mirror = Mirror::unconnected();
+        commit(
+            &mirror,
+            vec![stamp("meta.seen")],
+            vec![written(1, &[100])],
+            vec![written(2, &[200])],
+        );
+
+        let seen = |value| map([("seen", value)]);
+        assert_eq!(restored(&mirror, "meta", seen(time(200))), seen(time(100)));
+        // Another field, or another time in the same one, is left alone.
+        assert_eq!(restored(&mirror, "seen", time(200)), time(200));
+        assert_eq!(restored(&mirror, "meta", seen(time(201))), seen(time(201)));
+
+        // A write through a mask naming the field replaces it.
+        commit(
+            &mirror,
+            vec![put(Some(&["meta"]))],
+            vec![written(3, &[])],
+            vec![written(4, &[])],
+        );
+        assert_eq!(restored(&mirror, "meta", seen(time(200))), seen(time(200)));
+    }
+
+    #[tokio::test]
+    async fn a_mask_naming_another_field_keeps_the_server_time() {
+        let mirror = Mirror::unconnected();
+        commit(
+            &mirror,
+            vec![stamp("seen")],
+            vec![written(1, &[100])],
+            vec![written(2, &[200])],
+        );
+        commit(
+            &mirror,
+            vec![put(Some(&["name"]))],
+            vec![written(3, &[])],
+            vec![written(4, &[])],
+        );
+        assert_eq!(restored(&mirror, "seen", time(200)), time(100));
+    }
+
+    #[tokio::test]
+    async fn replacing_or_deleting_the_document_forgets_its_server_times() {
+        let replacements: [&dyn Fn(&Mirror); 5] = [
+            &|mirror| {
+                commit(
+                    mirror,
+                    vec![put(None)],
+                    vec![written(3, &[])],
+                    vec![written(4, &[])],
+                )
+            },
+            &|mirror| {
+                let delete = Write {
+                    operation: Some(write::Operation::Delete(NAME.into())),
+                    ..Default::default()
+                };
+                commit(
+                    mirror,
+                    vec![delete],
+                    vec![written(0, &[])],
+                    vec![written(0, &[])],
+                )
+            },
+            &|mirror| {
+                let document = Document {
+                    name: NAME.into(),
+                    update_time: timestamp(3),
+                    ..Default::default()
+                };
+                let request = UpdateDocumentRequest::default();
+                learn_update(mirror, &request, Ok(&document), Ok(&document));
+            },
+            &|mirror| {
+                let document = Document {
+                    name: NAME.into(),
+                    ..Default::default()
+                };
+                let request = CreateDocumentRequest::default();
+                learn_create(mirror, &request, Ok(&document), Ok(&document));
+            },
+            &|mirror| {
+                let request = DeleteDocumentRequest {
+                    name: NAME.into(),
+                    ..Default::default()
+                };
+                learn_delete(mirror, &request, Ok(&()), Ok(&()));
+            },
+        ];
+        for replace in replacements {
+            let mirror = Mirror::unconnected();
+            commit(
+                &mirror,
+                vec![stamp("seen")],
+                vec![written(1, &[100])],
+                vec![written(2, &[200])],
+            );
+            replace(&mirror);
+            assert_eq!(restored(&mirror, "seen", time(200)), time(200));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_the_primary_refused_in_a_batch_pairs_nothing() {
+        use crate::protos::google::rpc::Status as RpcStatus;
+        let mirror = Mirror::unconnected();
+        let request = BatchWriteRequest {
+            writes: vec![stamp("a"), stamp("b")],
+            ..Default::default()
+        };
+        let response = |status: [i32; 2], seen| BatchWriteResponse {
+            write_results: vec![written(1, &[seen]), written(1, &[seen])],
+            status: status
+                .map(|code| RpcStatus {
+                    code,
+                    ..Default::default()
+                })
+                .into(),
+        };
+        learn_batch_write(
+            &mirror,
+            &request,
+            Ok(&response([0, 9], 100)),
+            Ok(&response([0, 0], 200)),
+        );
+        assert_eq!(restored(&mirror, "a", time(200)), time(100));
+        assert_eq!(restored(&mirror, "b", time(200)), time(200));
+    }
+
+    #[tokio::test]
+    async fn an_update_time_precondition_is_swapped_for_the_shadows() {
+        let mirror = Mirror::unconnected();
+        let guarded = |seconds| {
+            Some(Precondition {
+                condition_type: timestamp(seconds).map(precondition::ConditionType::UpdateTime),
+            })
+        };
+
+        // Learned from a commit's answer.
+        commit(
+            &mirror,
+            vec![put(None)],
+            vec![written(10, &[])],
+            vec![written(20, &[])],
+        );
+        let mut request = CommitRequest {
+            writes: vec![Write {
+                current_document: guarded(10),
+                ..put(None)
+            }],
+            ..Default::default()
+        };
+        rewrite_commit(&mirror, &mut request);
+        assert_eq!(request.writes[0].current_document, guarded(20));
+        let mut request = DeleteDocumentRequest {
+            name: NAME.into(),
+            current_document: guarded(10),
+            ..Default::default()
+        };
+        rewrite_delete(&mirror, &mut request);
+        assert_eq!(request.current_document, guarded(20));
+
+        // And from a read.
+        let at = |seconds| Document {
+            name: NAME.into(),
+            update_time: timestamp(seconds),
+            ..Default::default()
+        };
+        learn_document(
+            &mirror,
+            &GetDocumentRequest::default(),
+            Ok(&at(30)),
+            Ok(&at(40)),
+        );
+        let mut request = UpdateDocumentRequest {
+            document: Some(at(0)),
+            current_document: guarded(30),
+            ..Default::default()
+        };
+        rewrite_update(&mirror, &mut request);
+        assert_eq!(request.current_document, guarded(40));
+        // A time the mirror never saw is left for the shadow to refuse.
+        let mut request = BatchWriteRequest {
+            writes: vec![Write {
+                current_document: guarded(50),
+                ..put(None)
+            }],
+            ..Default::default()
+        };
+        rewrite_batch_write(&mirror, &mut request);
+        assert_eq!(request.writes[0].current_document, guarded(50));
+    }
+
+    #[tokio::test]
+    async fn transaction_ids_and_page_tokens_are_swapped_for_the_shadows() {
+        let mirror = Mirror::unconnected();
+        let began = |transaction: &[u8]| BeginTransactionResponse {
+            transaction: transaction.to_vec(),
+        };
+        learn_begin(
+            &mirror,
+            &BeginTransactionRequest::default(),
+            Ok(&began(b"p")),
+            Ok(&began(b"s")),
+        );
+        let retry = || TransactionOptions {
+            mode: Some(transaction_options::Mode::ReadWrite(
+                transaction_options::ReadWrite {
+                    retry_transaction: b"p".to_vec(),
+                    ..Default::default()
+                },
+            )),
+        };
+        let retried = |options: &TransactionOptions| match &options.mode {
+            Some(transaction_options::Mode::ReadWrite(read_write)) => {
+                read_write.retry_transaction.clone()
+            }
+            _ => Vec::new(),
+        };
+
+        let mut commit = CommitRequest {
+            transaction: b"p".to_vec(),
+            ..Default::default()
+        };
+        rewrite_commit(&mirror, &mut commit);
+        assert_eq!(commit.transaction, b"s");
+
+        let mut begin = BeginTransactionRequest {
+            options: Some(retry()),
+            ..Default::default()
+        };
+        rewrite_begin(&mirror, &mut begin);
+        assert_eq!(retried(&begin.options.unwrap()), b"s");
+
+        let mut get = GetDocumentRequest {
+            consistency_selector: Some(get_document_request::ConsistencySelector::Transaction(
+                b"p".to_vec(),
+            )),
+            ..Default::default()
+        };
+        rewrite_get(&mirror, &mut get);
+        assert_eq!(
+            get.consistency_selector,
+            Some(get_document_request::ConsistencySelector::Transaction(
+                b"s".to_vec()
+            ))
+        );
+
+        let mut query = RunQueryRequest {
+            consistency_selector: Some(run_query_request::ConsistencySelector::NewTransaction(
+                retry(),
+            )),
+            ..Default::default()
+        };
+        rewrite_query(&mirror, &mut query);
+        let Some(run_query_request::ConsistencySelector::NewTransaction(options)) =
+            &query.consistency_selector
+        else {
+            panic!("the selector changed kind");
+        };
+        assert_eq!(retried(options), b"s");
+
+        let mut rollback = RollbackRequest {
+            transaction: b"p".to_vec(),
+            ..Default::default()
+        };
+        rewrite_rollback(&mirror, &mut rollback);
+        assert_eq!(rollback.transaction, b"s");
+
+        let page = |token: &str| ListDocumentsResponse {
+            next_page_token: token.into(),
+            ..Default::default()
+        };
+        learn_list(
+            &mirror,
+            &ListDocumentsRequest::default(),
+            Ok(&page("next-p")),
+            Ok(&page("next-s")),
+        );
+        let mut list = ListDocumentsRequest {
+            page_token: "next-p".into(),
+            ..Default::default()
+        };
+        rewrite_list(&mirror, &mut list);
+        assert_eq!(list.page_token, "next-s");
+    }
+
+    #[test]
+    fn a_create_without_an_id_takes_the_primarys() {
+        let created = Document {
+            name: format!("{NAME}/sub/picked"),
+            ..Default::default()
+        };
+        let create = |id: &str| CreateDocumentRequest {
+            document_id: id.into(),
+            ..Default::default()
+        };
+        let mut request = create("");
+        follow_create(&mut request, Ok(&created));
+        assert_eq!(request.document_id, "picked");
+        let mut request = create("chosen");
+        follow_create(&mut request, Ok(&created));
+        assert_eq!(request.document_id, "chosen");
     }
 }
