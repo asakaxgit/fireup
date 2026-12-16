@@ -197,7 +197,7 @@ AUTH: email/password sign-up and sign-in, anonymous sign-in, custom-token sign-i
 
 Storage is in-memory unless --postgres-url is given, in which case documents and accounts are stored in PostgreSQL and survive a restart.
 
-SECURITY RULES: a Firestore rules file can be loaded with --rules-file, or per project with PUT /emulator/v1/projects/{p}:securityRules (what @firebase/rules-unit-testing's loadFirestoreRules sends). Rules are stored but not yet evaluated: every request is still served.
+SECURITY RULES: a Firestore rules file can be loaded with --rules-file, or per project with PUT /emulator/v1/projects/{p}:securityRules (what @firebase/rules-unit-testing's loadFirestoreRules sends). A project with rules serves Firestore requests only where an allow statement permits them and answers PERMISSION_DENIED otherwise; a project without rules is open. `Bearer owner` (a server client library) bypasses rules only from a loopback address. The Datastore surface does not consult rules.
 
 LOCAL DEVELOPMENT ONLY: the auth surface mints unsigned ID tokens and checks no API key or admin credential, so anything that can reach the port can act as any account. The default bind is loopback; keep it that way.")]
     Local {
@@ -246,7 +246,7 @@ LOCAL DEVELOPMENT ONLY: the auth surface mints unsigned ID tokens and checks no 
         max_connections: usize,
 
         /// Firestore Security Rules file to load for --project-id at startup.
-        /// Rules are stored but not yet evaluated: every request is still served
+        /// Firestore requests to that project are then checked against it
         #[arg(long, value_name = "PATH", global = true)]
         rules_file: Option<std::path::PathBuf>,
     },

@@ -9,10 +9,18 @@
 //!   libraries send when pointed at a local endpoint with
 //!   `FIRESTORE_EMULATOR_HOST`. Server client libraries bypass Security Rules
 //!   (documented in "Get started with Cloud Firestore Security Rules"), so this
-//!   caller is privileged;
+//!   caller is privileged — though [`super::enforce`] honours it only from a
+//!   loopback address;
 //! * **`Bearer <ID token>`** — an end user. The token is unsigned, as every
 //!   token a local endpoint deals in is (see [`crate::local::auth::token`]),
-//!   but its project, subject and expiry are still checked.
+//!   but its project (`aud`, and `iss` when present) and subject are still
+//!   checked, and a token whose `sub` and `user_id` name different users is
+//!   refused rather than read as either. Expiry is not checked: the
+//!   open-source (Apache-2.0) `createMockUserToken` that
+//!   `@firebase/rules-unit-testing` builds every `authenticatedContext` with
+//!   sets `exp` to an hour after an `iat` of 0, so every such token has long
+//!   expired — and since nothing signs these tokens, anyone can mint one that
+//!   has not, which makes expiry no protection here.
 //!
 //! Nothing here decides access; it only reads the caller. A credential that
 //! cannot be read is an error rather than "no credential", so that the
@@ -22,7 +30,7 @@
 use serde_json::{Map, Value as Json};
 use tonic::metadata::MetadataMap;
 
-use crate::local::auth::token::{read_id_token, TokenError};
+use crate::local::auth::token::{issuer, read_id_token, TokenError};
 
 /// The bearer value that marks a privileged server client.
 pub const OWNER_TOKEN: &str = "owner";
@@ -56,6 +64,8 @@ pub enum CredentialError {
     NotBearer,
     /// A bearer token that is not a usable ID token for this project.
     Token(TokenError),
+    /// An ID token whose `sub` and `user_id` claims name different users.
+    SubjectMismatch,
 }
 
 impl CredentialError {
@@ -70,6 +80,9 @@ impl CredentialError {
             }
             CredentialError::Token(TokenError::MissingSubject) => "the ID token has no subject",
             CredentialError::Token(TokenError::Malformed) => "the ID token is malformed",
+            CredentialError::SubjectMismatch => {
+                "the ID token's sub and user_id claims name different users"
+            }
         }
     }
 }
@@ -84,11 +97,10 @@ impl std::error::Error for CredentialError {}
 
 impl RequestAuth {
     /// Read the caller from `metadata`, checking an ID token against
-    /// `project_id` — the project the request addresses — at `now_seconds`.
+    /// `project_id` — the project the request addresses.
     pub fn from_metadata(
         metadata: &MetadataMap,
         project_id: &str,
-        now_seconds: i64,
     ) -> Result<Self, CredentialError> {
         let mut values = metadata.get_all("authorization").iter();
         let Some(value) = values.next() else {
@@ -99,15 +111,11 @@ impl RequestAuth {
             return Err(CredentialError::Unreadable);
         }
         let value = value.to_str().map_err(|_| CredentialError::Unreadable)?;
-        Self::from_authorization(value, project_id, now_seconds)
+        Self::from_authorization(value, project_id)
     }
 
     /// Read the caller from one `authorization` value.
-    pub fn from_authorization(
-        value: &str,
-        project_id: &str,
-        now_seconds: i64,
-    ) -> Result<Self, CredentialError> {
+    pub fn from_authorization(value: &str, project_id: &str) -> Result<Self, CredentialError> {
         let (scheme, token) = value
             .trim()
             .split_once(' ')
@@ -124,8 +132,21 @@ impl RequestAuth {
             return Ok(RequestAuth::Privileged);
         }
 
+        // No time is earlier than `i64::MIN`, so no token is expired at it;
+        // see the module docs for why expiry is not checked.
         let (checked, claims) =
-            read_id_token(token, project_id, now_seconds).map_err(CredentialError::Token)?;
+            read_id_token(token, project_id, i64::MIN).map_err(CredentialError::Token)?;
+        if claims
+            .get("iss")
+            .is_some_and(|iss| iss.as_str() != Some(issuer(project_id).as_str()))
+        {
+            return Err(CredentialError::Token(TokenError::WrongAudience));
+        }
+        if let (Some(sub), Some(user_id)) = (claims.get("sub"), claims.get("user_id")) {
+            if sub != user_id {
+                return Err(CredentialError::SubjectMismatch);
+            }
+        }
         Ok(RequestAuth::User(UserAuth {
             uid: checked.local_id,
             token: claims,
@@ -191,7 +212,7 @@ mod tests {
     #[test]
     fn no_header_is_an_unauthenticated_caller() {
         assert_eq!(
-            RequestAuth::from_metadata(&MetadataMap::new(), "demo", NOW),
+            RequestAuth::from_metadata(&MetadataMap::new(), "demo"),
             Ok(RequestAuth::Unauthenticated)
         );
     }
@@ -199,7 +220,7 @@ mod tests {
     #[test]
     fn bearer_owner_is_privileged() {
         for value in ["Bearer owner", "bearer owner", "  Bearer   owner  "] {
-            let auth = RequestAuth::from_metadata(&metadata(&[value]), "demo", NOW)
+            let auth = RequestAuth::from_metadata(&metadata(&[value]), "demo")
                 .unwrap_or_else(|error| panic!("{value:?}: {error}"));
             assert!(auth.is_privileged(), "{value:?}");
             assert!(auth.user().is_none());
@@ -209,7 +230,7 @@ mod tests {
     #[test]
     fn an_id_token_becomes_the_user_with_every_claim() {
         let header = format!("Bearer {}", alice("demo"));
-        let auth = RequestAuth::from_metadata(&metadata(&[&header]), "demo", NOW).expect("user");
+        let auth = RequestAuth::from_metadata(&metadata(&[&header]), "demo").expect("user");
 
         let user = auth.user().expect("a user");
         assert_eq!(user.uid, "alice");
@@ -223,16 +244,54 @@ mod tests {
     }
 
     #[test]
-    fn a_token_for_another_project_or_past_its_expiry_is_refused() {
+    fn a_token_for_another_project_is_refused() {
         let header = format!("Bearer {}", alice("demo"));
         assert_eq!(
-            RequestAuth::from_metadata(&metadata(&[&header]), "other", NOW),
+            RequestAuth::from_metadata(&metadata(&[&header]), "other"),
             Err(CredentialError::Token(TokenError::WrongAudience))
         );
-        assert_eq!(
-            RequestAuth::from_metadata(&metadata(&[&header]), "demo", NOW + 3600),
-            Err(CredentialError::Token(TokenError::Expired))
+    }
+
+    #[test]
+    fn a_rules_unit_testing_mock_token_is_read_though_its_exp_has_passed() {
+        // What `createMockUserToken` builds for `authenticatedContext('bob')`.
+        let header = format!(
+            "Bearer {}",
+            mock_user_token(json!({
+                "iss": "https://securetoken.google.com/demo",
+                "aud": "demo",
+                "iat": 0,
+                "exp": 3600,
+                "auth_time": 0,
+                "sub": "bob",
+                "user_id": "bob",
+                "firebase": { "sign_in_provider": "custom", "identities": {} },
+            }))
         );
+        let auth = RequestAuth::from_metadata(&metadata(&[&header]), "demo").expect("read");
+        assert_eq!(auth.user().map(|user| user.uid.as_str()), Some("bob"));
+    }
+
+    #[test]
+    fn a_token_naming_two_users_or_another_issuer_is_refused() {
+        let token = |claims: Json| format!("Bearer {}", mock_user_token(claims));
+        let two_users = token(json!({
+            "aud": "demo", "exp": NOW + 60, "sub": "alice", "user_id": "mallory",
+        }));
+        assert_eq!(
+            RequestAuth::from_metadata(&metadata(&[&two_users]), "demo"),
+            Err(CredentialError::SubjectMismatch)
+        );
+        let other_issuer = token(json!({
+            "aud": "demo", "exp": NOW + 60, "sub": "alice",
+            "iss": "https://securetoken.google.com/other",
+        }));
+        assert_eq!(
+            RequestAuth::from_metadata(&metadata(&[&other_issuer]), "demo"),
+            Err(CredentialError::Token(TokenError::WrongAudience))
+        );
+        let only_sub = token(json!({ "aud": "demo", "exp": NOW + 60, "sub": "alice" }));
+        assert!(RequestAuth::from_metadata(&metadata(&[&only_sub]), "demo").is_ok());
     }
 
     #[test]
@@ -260,7 +319,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                RequestAuth::from_metadata(&metadata(&values), "demo", NOW),
+                RequestAuth::from_metadata(&metadata(&values), "demo"),
                 Err(expected),
                 "{values:?}"
             );

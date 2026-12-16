@@ -4,8 +4,9 @@
 //! `@firebase/rules-unit-testing` client's `loadFirestoreRules` sends: a `PUT`
 //! of `{"rules":{"files":[{"content":...}]}}` with the text/plain content type
 //! `fetch` gives a string body. The unit tests in `src/local/rules/` cover the
-//! handler; this file proves the wire, startup loading, and that loading rules
-//! leaves Firestore serving exactly what it served before.
+//! handler; this file proves the wire, startup loading, and that a loaded
+//! ruleset reaches the Firestore surface. What rules allow and deny is covered
+//! by `local_security_rules_enforcement_tests.rs`.
 
 use std::net::SocketAddr;
 
@@ -20,7 +21,7 @@ use tokio::net::TcpStream;
 
 const PROJECT: &str = "fireup-rules-test";
 
-/// Denies everything once enforced. Loading it must change nothing yet.
+/// Denies every end-user request.
 const DENY_ALL: &str = "rules_version = '2';\n\
                         service cloud.firestore {\n  match /databases/{database}/documents {\n    \
                         match /{document=**} {\n      allow read, write: if false;\n    }\n  }\n}\n";
@@ -86,7 +87,7 @@ async fn load_firestore_rules_request_is_accepted_and_replaces() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["enforced"], false);
+    assert_eq!(body["enforced"], true);
     assert_eq!(
         server.rules.ruleset(PROJECT).expect("loaded").files()[0].content,
         DENY_ALL
@@ -134,7 +135,7 @@ async fn a_load_without_a_body_is_a_4xx_and_another_project_stays_open() {
 }
 
 #[tokio::test]
-async fn loaded_rules_do_not_change_what_firestore_serves_yet() {
+async fn loaded_rules_deny_end_users_and_not_a_server_client() {
     let server = start(config()).await;
     let (status, _) = send(
         server.addr,
@@ -152,24 +153,39 @@ async fn loaded_rules_do_not_change_what_firestore_serves_yet() {
     let name = Value {
         value_type: Some(ValueType::StringValue("Alice".into())),
     };
-    client
-        .create_document(CreateDocumentRequest {
-            parent: root.clone(),
-            collection_id: "users".into(),
-            document_id: "alice".into(),
-            document: Some(Document {
-                fields: [("name".to_string(), name.clone())].into(),
-                ..Default::default()
-            }),
+    let create = CreateDocumentRequest {
+        parent: root.clone(),
+        collection_id: "users".into(),
+        document_id: "alice".into(),
+        document: Some(Document {
+            fields: [("name".to_string(), name.clone())].into(),
             ..Default::default()
-        })
+        }),
+        ..Default::default()
+    };
+    let denied = client
+        .create_document(create.clone())
         .await
-        .expect("served: rules are stored, not evaluated");
+        .expect_err("a signed-out create is denied");
+    assert_eq!(denied.code(), tonic::Code::PermissionDenied, "{denied:?}");
+
+    let mut as_owner = tonic::Request::new(create);
+    as_owner
+        .metadata_mut()
+        .insert("authorization", "Bearer owner".parse().expect("ascii"));
+    client
+        .create_document(as_owner)
+        .await
+        .expect("served: a server client library bypasses rules");
+    let mut as_owner = tonic::Request::new(GetDocumentRequest {
+        name: format!("{root}/users/alice"),
+        ..Default::default()
+    });
+    as_owner
+        .metadata_mut()
+        .insert("authorization", "Bearer owner".parse().expect("ascii"));
     let fetched = client
-        .get_document(GetDocumentRequest {
-            name: format!("{root}/users/alice"),
-            ..Default::default()
-        })
+        .get_document(as_owner)
         .await
         .expect("served")
         .into_inner();

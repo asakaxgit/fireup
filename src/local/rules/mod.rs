@@ -1,11 +1,9 @@
-//! Cloud Firestore Security Rules for `fireup local` — the control plane.
+//! Cloud Firestore Security Rules for `fireup local`.
 //!
-//! This is the foundation the rules evaluator is built on: somewhere to put a
-//! ruleset, a way to load one, a reading of its structure, and a reading of who
-//! is calling. It does **not** enforce anything yet. A loaded ruleset is
-//! parsed, stored and reported, and every request is still served, exactly as
-//! before; the startup log and the load response both say so, so nobody
-//! mistakes a loaded file for a protected database.
+//! A loaded ruleset is enforced on client Firestore traffic: a project with
+//! rules serves a request only when an `allow` statement permits it, and
+//! answers `PERMISSION_DENIED` otherwise. The Datastore surface does not
+//! consult rules, as in production, where Datastore access is governed by IAM.
 //!
 //! * [`RulesEngine`] holds one ruleset per project. A project with none is
 //!   **open** — every request is served — which is the documented behaviour of
@@ -16,10 +14,13 @@
 //! * [`request_auth`] reads the caller out of gRPC metadata, which is what
 //!   `request.auth` will be built from.
 //! * [`syntax`] reads a rules file into its `match` / `allow` / `function`
-//!   structure, refusing anything it does not recognise; [`path`] matches a
+//!   structure, refusing anything it does not recognise, and [`expr`] reads
+//!   each condition and function body into an expression; [`path`] matches a
 //!   document against `match` paths; [`method`] says which rule method each
-//!   Firestore RPC is checked with. Conditions are kept as source text until
-//!   the expression evaluator reads them.
+//!   Firestore RPC is checked with.
+//! * [`eval`] evaluates a condition, and [`enforce`] decides a request: it
+//!   builds `request` and `resource`, runs the applicable conditions, and
+//!   fetches what `get()` and `exists()` read.
 //!
 //! Rules are keyed by project because the Firestore surface is: it answers for
 //! whatever project a document name carries, so a test suite that loads rules
@@ -28,17 +29,22 @@
 //! Sources are public only — the Security Rules documentation and the
 //! open-source client libraries. See `docs/licenses/FIREBASE_GCP_LOCAL.md`.
 
+pub mod enforce;
+pub mod eval;
+pub mod expr;
 pub mod http;
 pub mod method;
 pub mod path;
 pub mod request_auth;
 pub mod syntax;
 
-use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, RwLock};
 
 use serde_json::Value as Json;
+use tracing::warn;
 
+pub use enforce::{Caller, Gate, Lookups, Writes};
 pub use method::{AllowMethod, Method, Rpc};
 pub use request_auth::{CredentialError, RequestAuth, UserAuth};
 pub use syntax::{Applicable, Rules};
@@ -185,6 +191,8 @@ impl Ruleset {
 #[derive(Debug, Default)]
 pub struct RulesEngine {
     rulesets: RwLock<HashMap<String, Arc<Ruleset>>>,
+    /// Projects already warned about being open while others have rules.
+    warned_open: Mutex<HashSet<String>>,
 }
 
 impl RulesEngine {
@@ -193,12 +201,11 @@ impl RulesEngine {
         Self::default()
     }
 
-    /// Whether loaded rules are evaluated against requests.
-    ///
-    /// `false` until the evaluator lands. Reported by the load response and by
-    /// discovery so a client can tell "loaded" from "enforced".
+    /// Whether loaded rules are evaluated against requests. Reported by the
+    /// load response and by discovery so a client can tell "loaded" from
+    /// "enforced".
     pub const fn enforces(&self) -> bool {
-        false
+        true
     }
 
     /// Replace `project`'s ruleset. The previous one, if any, is discarded
@@ -215,6 +222,29 @@ impl RulesEngine {
     /// Whether every request to `project` is served without consulting rules.
     pub fn is_open(&self, project: &str) -> bool {
         !self.enforces() || self.ruleset(project).is_none()
+    }
+
+    /// Note a request to `project`, which has no rules.
+    ///
+    /// Open is the documented behaviour, but when another project does have
+    /// rules it is more likely a typo in a project id than a choice — and the
+    /// typo would leave a test suite passing against an unprotected database.
+    /// Warned once per project.
+    pub fn note_open(&self, project: &str) {
+        if self.read().is_empty() {
+            return;
+        }
+        let mut warned = self
+            .warned_open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if warned.insert(project.to_string()) {
+            warn!(
+                project,
+                "project has no security rules loaded, so every request to it is served; \
+                 rules are loaded for other projects"
+            );
+        }
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, Arc<Ruleset>>> {
@@ -264,13 +294,12 @@ mod tests {
     }
 
     #[test]
-    fn loaded_rules_are_not_enforced_yet() {
-        // Until the evaluator lands, loading rules must not change what is
-        // served — the acceptance bar for the control plane on its own.
+    fn loaded_rules_are_enforced_for_their_project_only() {
         let engine = RulesEngine::new();
         engine.load("demo", Ruleset::from_source(OPEN).expect("ruleset"));
-        assert!(!engine.enforces());
-        assert!(engine.is_open("demo"));
+        assert!(engine.enforces());
+        assert!(!engine.is_open("demo"));
+        assert!(engine.is_open("other"));
     }
 
     #[test]

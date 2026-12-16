@@ -1176,6 +1176,20 @@ impl Query {
 
     /// Filter, order, page, and project `documents`.
     pub fn evaluate(&self, documents: Vec<Document>) -> Results {
+        let mut results = self.evaluate_whole(documents);
+        results.documents = results
+            .documents
+            .into_iter()
+            .map(|document| self.project(document))
+            .collect();
+        results
+    }
+
+    /// [`Query::evaluate`] without the `select` projection: the result set
+    /// as whole documents, for a caller that has to see every field before
+    /// the result is returned — a Security Rules check reads fields the
+    /// projection may drop. Apply [`Query::project`] to each afterwards.
+    pub fn evaluate_whole(&self, documents: Vec<Document>) -> Results {
         let mut matched: Vec<Document> = documents
             .into_iter()
             .filter(|document| self.admits(document))
@@ -1189,7 +1203,6 @@ impl Query {
                 .into_iter()
                 .skip(self.offset)
                 .take(self.limit.unwrap_or(usize::MAX))
-                .map(|document| self.project(document))
                 .collect(),
             skipped,
         }
@@ -1289,7 +1302,7 @@ impl Query {
     }
 
     /// Drop the fields a `select` projection did not ask for.
-    fn project(&self, mut document: Document) -> Document {
+    pub fn project(&self, mut document: Document) -> Document {
         if let Some(paths) = &self.projection {
             retain_field_paths(&mut document.fields, paths);
         }

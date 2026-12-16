@@ -1109,7 +1109,43 @@ source assigns a method to (`ListCollectionIds`, `PartitionQuery`,
 | No RE of proprietary binaries | Yes — the three public pages above and the vendored public proto; the Emulator Suite was neither run nor inspected, and no rules parser was read |
 | New deps/protos logged in this ledger | Yes — none added |
 | For a REST/JSON surface: public sources named | n/a — no new surface; the load path's 400 now carries parse errors |
-| Undocumented behaviours deferred / listed unsupported | Yes — the four Fireup-local restrictions and the unmapped RPCs are stated above and in `docs/local/README.md`; conditions are not evaluated and `"enforced"` stays `false` |
+| Undocumented behaviours deferred / listed unsupported | Yes — the four Fireup-local restrictions and the unmapped RPCs are stated above and in `docs/local/README.md`; conditions were not evaluated and `"enforced"` stayed `false` until enforcement landed |
+| Independent-implementation blurb preserved where relevant | Yes — on `src/local/rules/mod.rs`, extended to the new modules |
+| No production key material | n/a — nothing added |
+
+### Firestore Security Rules enforcement
+
+Loaded rules are enforced on the Firestore surface. Conditions and function
+bodies are parsed at load into expressions, evaluated against `request`,
+`resource` and the `match` wildcards, and every Firestore RPC passes the
+documents it reads or writes through a gate before the store is touched. No
+dependency, proto, or npm package is added: the expression parser and
+evaluator are hand-written, first-party code.
+
+#### What the implementation was written from
+
+| Source | Status | How it was used |
+|---|---|---|
+| [Security Rules language](https://firebase.google.com/docs/rules/rules-language) | Published Google documentation | Operators and their precedence, `in` and `is`, paths with `$(...)`, `function` with `let` and `return`, the 20-deep function call limit, and no recursion |
+| [Rules reference](https://firebase.google.com/docs/reference/rules/rules) (`rules.List`, `rules.Map`, `rules.String`, `rules.Path`, global functions) | Published Google documentation | The served methods (`size`, `hasAll`, `hasAny`, `hasOnly`, `concat`, `keys`, `values`, `get(key, default)`, `lower`, `upper`, `trim`), `int()`, `float()`, `string()`, `path()`, `debug()`, the type names `is` accepts, and that `error && false` is `false` and `error \|\| true` is `true` |
+| [Writing conditions for Cloud Firestore Security Rules](https://firebase.google.com/docs/firestore/security/rules-conditions) | Published Google documentation | `request.auth`, `resource.data`, `request.resource.data` as the document after the write, `request.time`, `get()` and `exists()` with their path form and their 10 / 20 document limits |
+| [Securely query data](https://firebase.google.com/docs/firestore/security/rules-query) | Published Google documentation | That rules are not filters — a query is refused, not trimmed |
+| [Get started with Cloud Firestore Security Rules](https://firebase.google.com/docs/firestore/security/get-started) | Published Google documentation, already rowed | That server client libraries bypass rules, and that Datastore-mode access is governed by IAM rather than rules |
+| `createMockUserToken` in the open-source `@firebase/util` (Apache-2.0) | Open source, public repository | The claim set `@firebase/rules-unit-testing` sends — an `exp` an hour after an `iat` of 0 — which is why `request.auth` does not check expiry |
+| `@firebase/rules-unit-testing` 6.0.0 and `firebase` 13.5.1 (Apache-2.0) | Open source, run as clients | The enforcement smoke in the PR, installed and run in a scratch directory; nothing added to the repository |
+
+Fireup-local choices, stated in `docs/local/README.md`: a query is checked
+document by document rather than proved safe from its constraints; what is not
+served yet evaluates to an error and so denies; `Bearer owner` is honoured only
+from a loopback address; a batch may address one database; expressions nest at
+most 100 levels, and brackets, calls and unary operators at most 32.
+
+| Checklist item | Firestore Security Rules enforcement |
+|---|---|
+| No RE of proprietary binaries | Yes — the public pages above and open-source clients run as clients; the Emulator Suite was neither run nor inspected, and no rules evaluator was read |
+| New deps/protos logged in this ledger | Yes — none added |
+| For a REST/JSON surface: public sources named | n/a — no new surface; the load response's `"enforced"` is now `true` |
+| Undocumented behaviours deferred / listed unsupported | Yes — `request.query`, `getAfter()`, `diff()`, `matches()`, timestamp and duration methods, `math.*` and the rest are listed as deferred in `docs/local/README.md` and deny when used |
 | Independent-implementation blurb preserved where relevant | Yes — on `src/local/rules/mod.rs`, extended to the new modules |
 | No production key material | n/a — nothing added |
 
