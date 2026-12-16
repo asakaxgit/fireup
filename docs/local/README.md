@@ -720,7 +720,7 @@ already run against Fireup unchanged.
 
 | How | What it does |
 |---|---|
-| `--rules-file PATH` | Load a rules file for `--project-id` at startup. A file that cannot be read, or is empty, stops startup. |
+| `--rules-file PATH` | Load a rules file for `--project-id` at startup. A file that cannot be read, is empty, or does not parse stops startup. |
 | `PUT /emulator/v1/projects/{p}:securityRules` | Replace project `p`'s rules. The body is `{"rules":{"files":[{"content":"<text>"}]}}`, which is what `@firebase/rules-unit-testing`'s `loadFirestoreRules` (and so `initializeTestEnvironment({ firestore: { rules } })`) sends. |
 | `GET /emulator/v1/projects/{p}:securityRules` | Fireup-local, for debugging: the loaded rules, in the shape `PUT` accepts, or `"rules": null`. |
 
@@ -735,12 +735,29 @@ curl -X PUT http://127.0.0.1:4589/emulator/v1/projects/demo:securityRules \
 - **No rules loaded means open** — every request is served — which is the
   documented behaviour of a local Firestore with no rules file.
 - **A load replaces**, never merges. A refused load (no body, not JSON, no
-  `rules.files`, an empty file) is a `400` and leaves the previous rules in
-  place.
+  `rules.files`, an empty file, more than one file, a file that does not parse)
+  is a `400` and leaves the previous rules in place.
 - **`"enforced": false`** in every response, and a startup / load warning, so a
   loaded file is not mistaken for a protected database. It flips when the
   evaluator lands.
-- The rules source is not parsed yet, so a syntax error is not reported at load.
+- **The source is parsed at load**, and a file that does not parse is refused
+  with its line and column — `rules.files[0]:3:11: unknown method \`reed\`; ...`
+  — rather than loaded as no rules. What is read: `rules_version` (`'1'`, the
+  default, or `'2'`), one `service cloud.firestore` block, nested `match`
+  blocks, `allow` with `get`, `list`, `read`, `create`, `update`, `delete` and
+  `write`, and `function` declarations. Anything else — another service, an
+  `allow` outside a `match`, an unknown statement or method — is refused rather
+  than skipped. Conditions and function bodies are checked only for closed
+  brackets and strings until the evaluator reads them, and for a statement
+  word (`allow`, `match`, `function`) that shows a `;` is missing before it.
+- **`match` paths** follow the public rules structure page: `{name}` matches
+  one segment, `{name=**}` matches zero or more under `rules_version = '2'`
+  (one or more, and only at the end of the path, under `'1'`), nested blocks
+  join their paths, and a block applies only to documents its whole path
+  matches. Fireup-local restrictions, refused at load because no public
+  source defines them: at most one `{name=**}` on a path, counting enclosing
+  blocks; no wildcard name reused on the same path; `match` nesting at most
+  100 deep. Only one file per ruleset is read.
 
 The caller a rule will see as `request.auth` is already read from each gRPC
 request's `authorization` metadata
