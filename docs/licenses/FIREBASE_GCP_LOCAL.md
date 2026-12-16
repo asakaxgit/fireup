@@ -1079,7 +1079,7 @@ Fireup's own and are labelled so in `docs/local/README.md`; they copy nothing.
 | Independent-implementation blurb preserved where relevant | Yes — on `src/local/rules/mod.rs` |
 | No production key material | Yes — ID tokens stay unsigned; nothing signs or verifies a signature |
 
-### #PRNUM — Firestore Security Rules parser and path matcher
+### #179 — Firestore Security Rules parser and path matcher
 
 A loaded rules file is parsed into its `match` / `allow` / `function`
 structure, and a file that does not parse is refused at load. The `match` tree
@@ -1103,7 +1103,7 @@ wildcard name reused on one path, and one file per ruleset. RPCs no public
 source assigns a method to (`ListCollectionIds`, `PartitionQuery`,
 `ExecutePipeline`) are mapped to "unmapped", to be refused for an end user.
 
-| Checklist item | #PRNUM |
+| Checklist item | #179 |
 |---|---|
 | No RE of proprietary binaries | Yes — the three public pages above and the vendored public proto; the Emulator Suite was neither run nor inspected, and no rules parser was read |
 | New deps/protos logged in this ledger | Yes — none added |
