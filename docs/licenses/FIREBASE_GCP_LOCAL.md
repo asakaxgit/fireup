@@ -1079,6 +1079,39 @@ Fireup's own and are labelled so in `docs/local/README.md`; they copy nothing.
 | Independent-implementation blurb preserved where relevant | Yes — on `src/local/rules/mod.rs` |
 | No production key material | Yes — ID tokens stay unsigned; nothing signs or verifies a signature |
 
+### #PRNUM — Firestore Security Rules parser and path matcher
+
+A loaded rules file is parsed into its `match` / `allow` / `function`
+structure, and a file that does not parse is refused at load. The `match` tree
+finds the `allow` statements that apply to a document path and method, and
+each Firestore RPC is mapped to the rule method it is checked with. Nothing is
+evaluated yet. No dependency, proto, or npm package is added: the parser is
+hand-written, first-party code.
+
+#### What the implementation was written from
+
+| Source | Status | How it was used |
+|---|---|---|
+| [Structuring Cloud Firestore Security Rules](https://firebase.google.com/docs/firestore/security/rules-structure) | Published Google documentation | `service cloud.firestore`, the `/databases/{database}/documents` root, nested `match` joining paths, single-segment and recursive wildcards and their version 1 / version 2 semantics (one-or-more at the end vs zero-or-more), the collection-group `/{path=**}/…` form, overlapping matches allowing when any allows, `read`/`write` splitting into `get`/`list` and `create`/`update`/`delete`, and `create` applying to writes to documents that do not exist and `update` to ones that do |
+| [Security Rules language](https://firebase.google.com/docs/rules/rules-language) | Published Google documentation | `rules_version`, `allow` with and without a condition, and `function` declarations with parameters, `let` and `return` |
+| [Securely query data](https://firebase.google.com/docs/firestore/security/rules-query) | Published Google documentation | That a query is checked with `list` |
+| The vendored `google/firestore/v1/firestore.proto` | Public `googleapis` proto, already rowed | The RPC list the method mapping covers |
+
+Three choices are Fireup's own, stated in `docs/local/README.md` and refused at
+load rather than guessed: at most one recursive wildcard per `match`, no
+wildcard name reused on one path, and one file per ruleset. RPCs no public
+source assigns a method to (`ListCollectionIds`, `PartitionQuery`,
+`ExecutePipeline`) are mapped to "unmapped", to be refused for an end user.
+
+| Checklist item | #PRNUM |
+|---|---|
+| No RE of proprietary binaries | Yes — the three public pages above and the vendored public proto; the Emulator Suite was neither run nor inspected, and no rules parser was read |
+| New deps/protos logged in this ledger | Yes — none added |
+| For a REST/JSON surface: public sources named | n/a — no new surface; the load path's 400 now carries parse errors |
+| Undocumented behaviours deferred / listed unsupported | Yes — the three Fireup-local restrictions and the unmapped RPCs are stated above and in `docs/local/README.md`; conditions are not evaluated and `"enforced"` stays `false` |
+| Independent-implementation blurb preserved where relevant | Yes — on `src/local/rules/mod.rs`, extended to the new modules |
+| No production key material | n/a — nothing added |
+
 ## Compliance checklist, per phase
 
 The PR checklist in `.cursor/rules/firebase-gcp-compliance.mdc`, answered as each

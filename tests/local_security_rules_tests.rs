@@ -200,7 +200,7 @@ async fn rules_file_is_loaded_at_startup_for_the_configured_project() {
 }
 
 #[tokio::test]
-async fn an_unreadable_or_empty_rules_file_stops_startup() {
+async fn an_unreadable_empty_or_broken_rules_file_stops_startup() {
     let dir = tempfile::tempdir().expect("tempdir");
 
     let mut missing = config();
@@ -220,6 +220,46 @@ async fn an_unreadable_or_empty_rules_file_stops_startup() {
         .err()
         .expect("an empty file is fatal");
     assert!(format!("{error:#}").contains("empty"), "{error:#}");
+
+    let broken = dir.path().join("broken.rules");
+    std::fs::write(&broken, DENY_ALL.replace("allow read", "allow reed")).expect("write");
+    let mut typo = config();
+    typo.rules_file = Some(broken.clone());
+    let error = local::spawn(typo)
+        .await
+        .err()
+        .expect("a file that does not parse is fatal");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains(&format!("{}:5:13: unknown method `reed`", broken.display())),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn rules_that_do_not_parse_are_refused_and_the_old_rules_stay() {
+    let server = start(config()).await;
+    let path = rules_path(PROJECT);
+    assert_eq!(
+        send(server.addr, "PUT", &path, &rules_body(DENY_ALL))
+            .await
+            .0,
+        200
+    );
+
+    let broken = DENY_ALL.replace("if false", "if (false");
+    let (status, body) = send(server.addr, "PUT", &path, &rules_body(&broken)).await;
+    assert_eq!(status, 400, "{body}");
+    let message = body["error"]["message"].as_str().expect("message");
+    assert!(message.starts_with("rules.files[0]:"), "{message}");
+    assert!(message.contains("does not close the `(`"), "{message}");
+    assert_eq!(
+        server.rules.ruleset(PROJECT).expect("still loaded").files()[0].content,
+        DENY_ALL,
+        "a refused load must not replace what was there"
+    );
+
+    server.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test]

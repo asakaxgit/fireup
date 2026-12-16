@@ -1,11 +1,11 @@
 //! Cloud Firestore Security Rules for `fireup local` — the control plane.
 //!
 //! This is the foundation the rules evaluator is built on: somewhere to put a
-//! ruleset, a way to load one, and a reading of who is calling. It does **not**
-//! enforce anything yet. A loaded ruleset is stored and reported, and every
-//! request is still served, exactly as before; the startup log and the load
-//! response both say so, so nobody mistakes a loaded file for a protected
-//! database.
+//! ruleset, a way to load one, a reading of its structure, and a reading of who
+//! is calling. It does **not** enforce anything yet. A loaded ruleset is
+//! parsed, stored and reported, and every request is still served, exactly as
+//! before; the startup log and the load response both say so, so nobody
+//! mistakes a loaded file for a protected database.
 //!
 //! * [`RulesEngine`] holds one ruleset per project. A project with none is
 //!   **open** — every request is served — which is the documented behaviour of
@@ -15,6 +15,11 @@
 //!   `loadFirestoreRules` sends, plus a Fireup-local `GET` of the same path.
 //! * [`request_auth`] reads the caller out of gRPC metadata, which is what
 //!   `request.auth` will be built from.
+//! * [`syntax`] reads a rules file into its `match` / `allow` / `function`
+//!   structure, refusing anything it does not recognise; [`path`] matches a
+//!   document against `match` paths; [`method`] says which rule method each
+//!   Firestore RPC is checked with. Conditions are kept as source text until
+//!   the expression evaluator reads them.
 //!
 //! Rules are keyed by project because the Firestore surface is: it answers for
 //! whatever project a document name carries, so a test suite that loads rules
@@ -24,14 +29,19 @@
 //! open-source client libraries. See `docs/licenses/FIREBASE_GCP_LOCAL.md`.
 
 pub mod http;
+pub mod method;
+pub mod path;
 pub mod request_auth;
+pub mod syntax;
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use serde_json::Value as Json;
 
+pub use method::{AllowMethod, Method, Rpc};
 pub use request_auth::{CredentialError, RequestAuth, UserAuth};
+pub use syntax::{Applicable, Rules};
 
 /// The rules handle every service shares.
 pub type SharedRules = Arc<RulesEngine>;
@@ -45,18 +55,27 @@ pub struct RulesFile {
     pub content: String,
 }
 
-/// A loaded ruleset: the source files exactly as they were given.
+/// A loaded ruleset: the source files exactly as they were given, and what
+/// they parsed to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ruleset {
     files: Vec<RulesFile>,
+    rules: Rules,
 }
 
 impl Ruleset {
-    /// A ruleset of `files`, refused if it has nothing in it.
+    /// A ruleset of `files`, refused if it has nothing in it or does not
+    /// parse.
     ///
     /// An empty ruleset is refused rather than stored, because "no rules" and
     /// "an empty rules file" must not be confused: the first is open, the
-    /// second — once rules are enforced — would deny everything.
+    /// second — once rules are enforced — would deny everything. A file that
+    /// does not parse is refused with its line and column rather than loaded
+    /// as "no rules", which would leave the project open.
+    ///
+    /// Only one file is read. The Rules API's `Source` can carry several, but
+    /// no public source says how their `service` blocks combine, so more than
+    /// one is refused rather than guessed at.
     pub fn new(files: Vec<RulesFile>) -> Result<Self, String> {
         if files.is_empty() {
             return Err("rules.files must contain at least one file".to_string());
@@ -64,7 +83,18 @@ impl Ruleset {
         if let Some(index) = files.iter().position(|file| file.content.trim().is_empty()) {
             return Err(format!("rules.files[{index}].content is empty"));
         }
-        Ok(Self { files })
+        if files.len() > 1 {
+            return Err(format!(
+                "rules.files has {} files; fireup local reads a ruleset from one file",
+                files.len()
+            ));
+        }
+        let file = &files[0];
+        let rules = syntax::parse(&file.content).map_err(|error| {
+            let name = file.name.as_deref().unwrap_or("rules.files[0]");
+            format!("{name}:{error}")
+        })?;
+        Ok(Self { files, rules })
     }
 
     /// A ruleset of one unnamed file, which is what a test suite loads.
@@ -122,6 +152,24 @@ impl Ruleset {
 
     pub fn files(&self) -> &[RulesFile] {
         &self.files
+    }
+
+    /// The parsed structure.
+    pub fn rules(&self) -> &Rules {
+        &self.rules
+    }
+
+    /// The `allow` statements that apply to `method` on a document of
+    /// `database` at `segments` — the collection/document path after
+    /// `documents/`.
+    pub fn applicable<S: AsRef<str>>(
+        &self,
+        database: &str,
+        segments: &[S],
+        method: Method,
+    ) -> Vec<Applicable<'_>> {
+        self.rules
+            .applicable(&path::document_path(database, segments), method)
     }
 
     /// Total source size in bytes, for reporting.
@@ -242,9 +290,59 @@ mod tests {
 
     #[test]
     fn a_named_file_keeps_its_name() {
-        let body = br#"{"rules":{"files":[{"name":"firestore.rules","content":"x"}]}}"#;
-        let ruleset = Ruleset::from_request_body(body).expect("a valid body");
+        let body = serde_json::json!({
+            "rules": { "files": [{ "name": "firestore.rules", "content": OPEN }] }
+        });
+        let ruleset =
+            Ruleset::from_request_body(body.to_string().as_bytes()).expect("a valid body");
         assert_eq!(ruleset.files()[0].name.as_deref(), Some("firestore.rules"));
+    }
+
+    #[test]
+    fn a_loaded_ruleset_is_parsed_and_answers_for_documents() {
+        let ruleset = Ruleset::from_source(
+            "rules_version = '2';\nservice cloud.firestore {\n  match \
+             /databases/{database}/documents {\n    match /users/{uid} {\n      \
+             allow read: if request.auth.uid == uid;\n    }\n  }\n}\n",
+        )
+        .expect("ruleset");
+        assert_eq!(ruleset.rules().version, path::RulesVersion::V2);
+
+        let found = ruleset.applicable("(default)", &["users", "alice"], Method::Get);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0].bindings.last(),
+            Some(&("uid".to_string(), path::Binding::Segment("alice".into())))
+        );
+        assert!(ruleset
+            .applicable("(default)", &["users", "alice"], Method::Update)
+            .is_empty());
+    }
+
+    #[test]
+    fn a_file_that_does_not_parse_is_refused_with_where() {
+        let error = Ruleset::new(vec![RulesFile {
+            name: Some("firestore.rules".into()),
+            content: "service cloud.firestore {\n  match /a/{b} { allow reed; }\n}\n".into(),
+        }])
+        .expect_err("a typo in a method name must not load");
+        assert!(
+            error.starts_with("firestore.rules:2:24: unknown method `reed`"),
+            "{error}"
+        );
+
+        let error = Ruleset::from_source("not rules").expect_err("refused");
+        assert!(error.starts_with("rules.files[0]:1:1: "), "{error}");
+    }
+
+    #[test]
+    fn more_than_one_file_is_refused() {
+        let file = RulesFile {
+            name: None,
+            content: OPEN.to_string(),
+        };
+        let error = Ruleset::new(vec![file.clone(), file]).expect_err("refused");
+        assert!(error.contains("has 2 files"), "{error}");
     }
 
     #[test]
@@ -267,6 +365,10 @@ mod tests {
             (
                 &br#"{"rules":{"files":[{"content":"x","name":3}]}}"#[..],
                 "name must be",
+            ),
+            (
+                &br#"{"rules":{"files":[{"content":"x"}]}}"#[..],
+                "rules.files[0]:1:1",
             ),
         ] {
             let error = Ruleset::from_request_body(body).expect_err(&format!(

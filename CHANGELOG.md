@@ -21,6 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   evaluated**: every request is still served, and every response and the
   startup log say so. The caller is read from gRPC `authorization` metadata
   into a `RequestAuth` the evaluator will use.
+- `fireup local` parses a loaded Firestore Security Rules file and refuses one
+  that does not parse — with its line and column — instead of storing it. The
+  parsed `match` tree finds the `allow` statements that apply to a document
+  path and method, with `{id}` and `{path=**}` wildcards bound under
+  `rules_version` `'1'` and `'2'` semantics, and each Firestore RPC is mapped
+  to the rule method it will be checked with. Rules are still not evaluated.
 - `fireup shadow`, a proxy for testing Fireup on an application's real
   traffic. It forwards each Firestore and Datastore gRPC call to the primary
   backend and answers with the primary's response. It sends the same call to
