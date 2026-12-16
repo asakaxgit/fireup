@@ -789,6 +789,10 @@ for the project named in the request's own resource name — never the server's
   arrived, from the proxy's own loopback connection, so a client of a shadow
   bound to a non-loopback address can bypass the shadow copy's rules. The
   shadow only ever answers with the primary's response.
+- **The loopback check does not cover the rules themselves.** The `PUT
+  :securityRules` endpoint takes any peer, as it must for a server published
+  from a container, so on a non-loopback bind a caller refused `Bearer owner`
+  can replace the rules with `allow read, write: if true` instead.
 - Credentials are not read at all for a project with no rules.
 
 ### What is enforced
@@ -849,6 +853,9 @@ Deferred — each evaluates to an error, and so denies, rather than to a guess:
   write earlier in the same batch is not visible to them.
 - A transaction's reads are checked when they are made; its commit's writes
   are checked like any other commit.
+- A `Listen` target keeps the rules its project had when the target was added.
+  A target opened before rules are loaded stays open, and one opened before a
+  replacement keeps the old rules. Load rules before opening listeners.
 
 ### Not covered
 
