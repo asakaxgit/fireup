@@ -1113,7 +1113,7 @@ source assigns a method to (`ListCollectionIds`, `PartitionQuery`,
 | Independent-implementation blurb preserved where relevant | Yes — on `src/local/rules/mod.rs`, extended to the new modules |
 | No production key material | n/a — nothing added |
 
-### Firestore Security Rules enforcement
+### #180 — Firestore Security Rules enforcement
 
 Loaded rules are enforced on the Firestore surface. Conditions and function
 bodies are parsed at load into expressions, evaluated against `request`,
@@ -1140,7 +1140,7 @@ served yet evaluates to an error and so denies; `Bearer owner` is honoured only
 from a loopback address; a batch may address one database; expressions nest at
 most 100 levels, and brackets, calls and unary operators at most 32.
 
-| Checklist item | Firestore Security Rules enforcement |
+| Checklist item | #180 |
 |---|---|
 | No RE of proprietary binaries | Yes — the public pages above and open-source clients run as clients; the Emulator Suite was neither run nor inspected, and no rules evaluator was read |
 | New deps/protos logged in this ledger | Yes — none added |
