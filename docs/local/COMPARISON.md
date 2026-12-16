@@ -115,16 +115,17 @@ are where the measured cells are.
 | Store | In-memory, or **PostgreSQL JSONB** that survives a restart | In-memory: "The Cloud Firestore emulator clears database contents when shut down" — with CLI export/import | Managed |
 | The same data as SQL tables | **Yes** — one database, real columns, `psql` | No | No |
 | Load a managed Firestore/Datastore export | **Yes** — `fireup import` (to SQL tables) and `fireup local seed` (to the data plane) | No — its import format is the emulator's own export | Managed restore |
-| Security Rules | No — every request is served | **Yes**, with a rules playground, evaluation traces and coverage reports | Yes |
+| Security Rules | **A documented subset**, enforced on Firestore and driven by `@firebase/rules-unit-testing` in CI; the rest of the language denies. No playground, traces or coverage reports — see [Security Rules](README.md#security-rules) | **Yes**, the whole language, with a rules playground, evaluation traces and coverage reports | Yes |
 | Local UI | No (SQL is the UI) | **Yes**, the Emulator Suite UI | Firebase console |
 | Functions triggers | No | **Yes** | Yes |
 | Published, machine-checked fidelity claims | **Yes** — 119 rows, each with a probe; CI fails if a documented row stops being true *or* a refusal stops being clear | It is the reference implementation | n/a |
 | Licence | Apache-2.0 | Firebase CLI: Apache-2.0. The Firestore/Datastore emulators are **closed-source** JARs the CLI downloads | Proprietary service |
 
 The short version: **Fireup puts the data in PostgreSQL where SQL can read it,
-and imports a managed export. Google's emulator serves Security Rules and
-Functions triggers, which Fireup does not, and is the reference implementation
-for everything else.** They are complementary, and Fireup's default port is
+and imports a managed export. Google's emulator serves all of the Security
+Rules language, where Fireup serves a documented subset, and Functions
+triggers, which Fireup does not; it is the reference implementation for
+everything else.** They are complementary, and Fireup's default port is
 chosen so they can run side by side.
 
 Measured on the 74 rows that could be measured: Fireup answers 68 as its matrix
@@ -406,8 +407,13 @@ promised all along.
   only one of the three that does this, and the reason the project exists.
 - **Realtime listeners** → either. Fireup serves `Listen`, without resume
   tokens or point-in-time resume.
-- **Aggregations, Security Rules, or Functions triggers** → Google's emulator.
-  Fireup refuses all three, explicitly.
+- **Security Rules unit tests** → either, if your rules stay inside Fireup's
+  [documented subset](README.md#security-rules) and your tests write through
+  transactions; Google's emulator otherwise, and for coverage reports. A rule
+  that uses a feature Fireup has not implemented denies, so a test fails
+  rather than passes by mistake.
+- **Aggregations or Functions triggers** → Google's emulator. Fireup refuses
+  both, explicitly.
 - **A local Datastore API** → Fireup, or Google's emulator in
   `--database-mode=datastore-mode`. Both serve it, and the emulator's Datastore
   mode is the one you cannot reach through `firebase emulators:start`.

@@ -424,6 +424,7 @@ const FREE_PORT_SMOKE_SCRIPTS: &[&str] = &[
     "scripts/smoke-local-firestore.sh",
     "scripts/smoke-local-auth.sh",
     "scripts/smoke-local-datastore.sh",
+    "scripts/smoke-local-rules.sh",
     "scripts/conformance-local.sh",
     "scripts/recorded-oracle-replay.sh",
 ];
