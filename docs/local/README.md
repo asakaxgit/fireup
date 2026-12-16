@@ -748,14 +748,16 @@ curl -X PUT http://127.0.0.1:4589/emulator/v1/projects/demo:securityRules \
   `write`, and `function` declarations. Anything else — another service, an
   `allow` outside a `match`, an unknown statement or method — is refused rather
   than skipped. Conditions and function bodies are checked only for closed
-  brackets and strings until the evaluator reads them.
+  brackets and strings until the evaluator reads them, and for a statement
+  word (`allow`, `match`, `function`) that shows a `;` is missing before it.
 - **`match` paths** follow the public rules structure page: `{name}` matches
   one segment, `{name=**}` matches zero or more under `rules_version = '2'`
   (one or more, and only at the end of the path, under `'1'`), nested blocks
   join their paths, and a block applies only to documents its whole path
-  matches. Two Fireup-local restrictions, refused at load because no public
-  source defines them: at most one `{name=**}` per `match`, and no wildcard
-  name reused on the same path. Only one file per ruleset is read.
+  matches. Fireup-local restrictions, refused at load because no public
+  source defines them: at most one `{name=**}` on a path, counting enclosing
+  blocks; no wildcard name reused on the same path; `match` nesting at most
+  100 deep. Only one file per ruleset is read.
 
 The caller a rule will see as `request.auth` is already read from each gRPC
 request's `authorization` metadata

@@ -1097,9 +1097,10 @@ hand-written, first-party code.
 | [Securely query data](https://firebase.google.com/docs/firestore/security/rules-query) | Published Google documentation | That a query is checked with `list` |
 | The vendored `google/firestore/v1/firestore.proto` | Public `googleapis` proto, already rowed | The RPC list the method mapping covers |
 
-Three choices are Fireup's own, stated in `docs/local/README.md` and refused at
-load rather than guessed: at most one recursive wildcard per `match`, no
-wildcard name reused on one path, and one file per ruleset. RPCs no public
+Four choices are Fireup's own, stated in `docs/local/README.md` and refused at
+load rather than guessed: at most one recursive wildcard on a path (enclosing
+blocks included), no wildcard name reused on one path, `match` nesting at most
+100 deep, and one file per ruleset. RPCs no public
 source assigns a method to (`ListCollectionIds`, `PartitionQuery`,
 `ExecutePipeline`) are mapped to "unmapped", to be refused for an end user.
 
@@ -1108,7 +1109,7 @@ source assigns a method to (`ListCollectionIds`, `PartitionQuery`,
 | No RE of proprietary binaries | Yes — the three public pages above and the vendored public proto; the Emulator Suite was neither run nor inspected, and no rules parser was read |
 | New deps/protos logged in this ledger | Yes — none added |
 | For a REST/JSON surface: public sources named | n/a — no new surface; the load path's 400 now carries parse errors |
-| Undocumented behaviours deferred / listed unsupported | Yes — the three Fireup-local restrictions and the unmapped RPCs are stated above and in `docs/local/README.md`; conditions are not evaluated and `"enforced"` stays `false` |
+| Undocumented behaviours deferred / listed unsupported | Yes — the four Fireup-local restrictions and the unmapped RPCs are stated above and in `docs/local/README.md`; conditions are not evaluated and `"enforced"` stays `false` |
 | Independent-implementation blurb preserved where relevant | Yes — on `src/local/rules/mod.rs`, extended to the new modules |
 | No production key material | n/a — nothing added |
 

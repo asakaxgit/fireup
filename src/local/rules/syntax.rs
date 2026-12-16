@@ -180,6 +180,15 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
+/// How deep `match` blocks may nest. The parser recurses once per level, so
+/// without a cap a small request could exhaust the stack and abort the
+/// process; real rulesets nest a handful deep.
+const MAX_MATCH_DEPTH: usize = 100;
+
+/// Words that start a statement and so cannot appear in a condition. Meeting
+/// one there means the `;` before it is missing.
+const STATEMENT_KEYWORDS: [&str; 3] = ["allow", "match", "function"];
+
 /// The service name a Firestore ruleset must declare.
 const FIRESTORE_SERVICE: &str = "cloud.firestore";
 
@@ -189,6 +198,7 @@ pub fn parse(source: &str) -> Result<Rules, ParseError> {
         source,
         pos: 0,
         version: RulesVersion::V1,
+        depth: 0,
     };
     parser.version = parser.rules_version()?;
 
@@ -276,6 +286,8 @@ struct Parser<'s> {
     /// Byte offset of the next unread character.
     pos: usize,
     version: RulesVersion,
+    /// How many `match` blocks enclose the cursor.
+    depth: usize,
 }
 
 impl<'s> Parser<'s> {
@@ -461,8 +473,12 @@ impl<'s> Parser<'s> {
         let mut chars = self.rest().char_indices().skip(1);
         while let Some((offset, c)) = chars.next() {
             match c {
+                // A backslash escapes the next character, but never carries a
+                // string onto the next line.
                 '\\' => {
-                    chars.next();
+                    if matches!(chars.next(), None | Some((_, '\n'))) {
+                        break;
+                    }
                 }
                 '\n' => break,
                 c if c == quote => {
@@ -541,6 +557,12 @@ impl<'s> Parser<'s> {
     ) -> Result<Match, ParseError> {
         self.skip_trivia()?;
         let path_at = self.pos;
+        if self.depth == MAX_MATCH_DEPTH {
+            return Err(self.error_at(
+                at,
+                format!("`match` blocks nest more than {MAX_MATCH_DEPTH} deep"),
+            ));
+        }
         let pattern = self.path()?;
 
         let recursive: Vec<usize> = pattern
@@ -574,6 +596,19 @@ impl<'s> Parser<'s> {
                 ));
             }
         }
+        // Two recursive wildcards on one joined path could split the segments
+        // between them more than one way, and no public source says which
+        // split binds. Refused, as within a single match.
+        let enclosing_recursive = enclosing
+            .iter()
+            .any(|segment| matches!(segment, Segment::Recursive(_)));
+        if !recursive.is_empty() && enclosing_recursive {
+            return Err(self.error_at(
+                path_at,
+                "an enclosing match already has a recursive wildcard; use at most one per path"
+                    .to_string(),
+            ));
+        }
         for (index, segment) in pattern.segments.iter().enumerate() {
             let Some(name) = segment.variable() else {
                 continue;
@@ -595,7 +630,9 @@ impl<'s> Parser<'s> {
         self.expect('{', "to open the match block")?;
         let enclosing_len = enclosing.len();
         enclosing.extend(pattern.segments.iter().cloned());
+        self.depth += 1;
         let body = self.block(BlockKind::Match, at, enclosing);
+        self.depth -= 1;
         enclosing.truncate(enclosing_len);
         let body = body?;
 
@@ -777,6 +814,9 @@ impl<'s> Parser<'s> {
     fn balanced(&mut self, until: Until, start: usize) -> Result<&'s str, ParseError> {
         let from = self.pos;
         let mut open: Vec<(char, usize)> = Vec::new();
+        // The last character that is not whitespace or a comment, so that a
+        // field such as `data.match` is not mistaken for a statement.
+        let mut previous: Option<char> = None;
         loop {
             let Some(c) = self.peek() else {
                 let what = match until {
@@ -788,6 +828,16 @@ impl<'s> Parser<'s> {
             match c {
                 '\'' | '"' => {
                     self.skip_string(c)?;
+                    previous = Some(c);
+                    continue;
+                }
+                c if is_ident_start(c) => {
+                    let at = self.pos;
+                    let word = self.ident().unwrap_or_default();
+                    if previous != Some('.') && STATEMENT_KEYWORDS.contains(&word) {
+                        return Err(self.error_at(at, format!("expected `;` before `{word}`")));
+                    }
+                    previous = word.chars().last();
                     continue;
                 }
                 '/' if self.rest().starts_with("//") || self.rest().starts_with("/*") => {
@@ -819,6 +869,9 @@ impl<'s> Parser<'s> {
                     return Ok(&self.source[from..self.pos]);
                 }
                 _ => {}
+            }
+            if !c.is_whitespace() {
+                previous = Some(c);
             }
             self.pos += c.len_utf8();
         }
@@ -1128,6 +1181,11 @@ service cloud.firestore {
             ("service cloud.firestore {\n  match /a/{} { }\n}", 2, 13, "wildcard name"),
             ("service cloud.firestore {\n  match /{a=**}/b/{c=**} { }\n}", 2, 9, "more than one recursive"),
             ("service cloud.firestore {\n  match /{a=**}/b/{c} { }\n}", 2, 9, "must end the path"),
+            ("rules_version = '2';\nservice cloud.firestore {\n  match /{a=**} {\n    match /b/{c=**} { }\n  }\n}", 4, 11, "at most one per path"),
+            ("service cloud.firestore {\n  match /a/{b} {\n    allow read: if false\n    allow write;\n  }\n}", 4, 5, "expected `;` before `allow`"),
+            ("service cloud.firestore {\n  match /a/{b} {\n    allow read: if false\n    match /c/{d} { allow write; }\n  }\n}", 4, 5, "expected `;` before `match`"),
+            ("service cloud.firestore {\n  function f() { return 1\n  function g() { return 2; } }\n}", 3, 3, "expected `;` before `function`"),
+            ("service cloud.firestore {\n  match /a/{b} {\n    allow read: if x == 'a\\\n';\n  }\n}", 3, 25, "string is never closed"),
             ("service cloud.firestore {\n  match /{a=**} {\n    match /b/{c} { }\n  }\n}", 3, 11, "must end the path"),
             ("service cloud.firestore {\n  match /a/{id} {\n    match /b/{id} { }\n  }\n}", 3, 11, "`id` is already bound"),
             ("service cloud.firestore {\n  function f() { true }\n}", 2, 3, "has no `return`"),
@@ -1149,6 +1207,38 @@ service cloud.firestore {
                 "{source:?}: {refused}"
             );
         }
+    }
+
+    #[test]
+    fn statement_words_are_fields_or_strings_inside_a_condition() {
+        let source = "service cloud.firestore { match /a/{b} {\n  allow read: if \
+                      resource.data.match == 'allow' && request.resource.data.function \
+                      in {'match': 1};\n} }";
+        let rules = parse(source).expect("parses");
+        assert!(rules.matches[0].allows[0]
+            .condition
+            .as_ref()
+            .expect("condition")
+            .source
+            .ends_with("in {'match': 1}"));
+    }
+
+    #[test]
+    fn match_blocks_nest_only_so_deep() {
+        let nested = |depth: usize| {
+            format!(
+                "service cloud.firestore {{ {}{} }}",
+                "match /a {".repeat(depth),
+                "}".repeat(depth)
+            )
+        };
+        parse(&nested(MAX_MATCH_DEPTH)).expect("the deepest allowed nesting parses");
+        let refused = error(&nested(MAX_MATCH_DEPTH + 1));
+        assert!(refused.message.contains("nest more than"), "{refused}");
+
+        // Far deeper than the stack could recurse is refused, not a crash.
+        let refused = error(&nested(100_000));
+        assert!(refused.message.contains("nest more than"), "{refused}");
     }
 
     #[test]
