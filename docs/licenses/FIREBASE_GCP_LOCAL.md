@@ -1048,7 +1048,7 @@ not Google code. Its licences are recorded in
 | Independent-implementation blurb preserved where relevant | Yes — unchanged |
 | No production key material | Yes — tokens come from the user's command at run time; none committed, and none given to CI |
 
-### #PRNUM — Firestore Security Rules control plane
+### #178 — Firestore Security Rules control plane
 
 `fireup local` can be given a Cloud Firestore Security Rules file, with
 `--rules-file` or with `PUT /emulator/v1/projects/{p}:securityRules`, and reads
@@ -1070,7 +1070,7 @@ package is added to the repository.
 The success body, the `GET` of the same path, and the per-project keying are
 Fireup's own and are labelled so in `docs/local/README.md`; they copy nothing.
 
-| Checklist item | #PRNUM |
+| Checklist item | #178 |
 |---|---|
 | No RE of proprietary binaries | Yes — public docs and the open-source `@firebase/rules-unit-testing` client, run as a client; the Emulator Suite was neither run nor inspected |
 | New deps/protos logged in this ledger | Yes — none added; the client used for verification ran from a scratch directory |
