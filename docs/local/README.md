@@ -54,6 +54,7 @@ will talk plaintext to Fireup instead of production.
 | `--database-id` | `(default)` | Firestore's default database is literally `(default)`. Datastore clients use `""` for the same database. |
 | `--enable` | `firestore`, `datastore`, `auth` | Services to serve. Repeatable; closed set, so a typo is an error. |
 | `--max-connections` | `5` | PostgreSQL pool size. |
+| `--rules-file` | *(unset)* | Firestore Security Rules to load for `--project-id` at startup. Stored, **not yet evaluated** — see [Security Rules](#security-rules). |
 
 All three services are on by default. `--enable firestore` alone serves neither
 Datastore nor Auth, and a request to a disabled service says so rather than
@@ -702,12 +703,53 @@ whole entity is removed rather than some of its properties.
 - **No indexes and no index errors.** Production Firestore rejects some queries
   until a composite index exists; Fireup runs them. A query that works here can
   still need an index in production.
-- **No auth and no security rules.** Every request is served; an ID token from
-  the auth service is not required, checked, or consulted by the Firestore data
-  plane. The two services share a port and a project id, not an authorization
-  model. Bind loopback only (the default).
+- **No auth and no security rules enforcement.** Every request is served; an ID
+  token from the auth service is not required, checked, or consulted by the
+  Firestore data plane. Rules can be loaded but are not evaluated yet — see
+  [Security Rules](#security-rules). The two services share a port and a project
+  id, not an authorization model. Bind loopback only (the default).
 - **In-memory unless `--postgres-url` is given**, in which case data survives a
   restart.
+
+## Security Rules
+
+Cloud Firestore Security Rules can be **loaded** but are **not yet evaluated**:
+every request is still served, whatever the rules say. This is the control
+plane the evaluator will sit on, landed first so test suites that load rules
+already run against Fireup unchanged.
+
+| How | What it does |
+|---|---|
+| `--rules-file PATH` | Load a rules file for `--project-id` at startup. A file that cannot be read, or is empty, stops startup. |
+| `PUT /emulator/v1/projects/{p}:securityRules` | Replace project `p`'s rules. The body is `{"rules":{"files":[{"content":"<text>"}]}}`, which is what `@firebase/rules-unit-testing`'s `loadFirestoreRules` (and so `initializeTestEnvironment({ firestore: { rules } })`) sends. |
+| `GET /emulator/v1/projects/{p}:securityRules` | Fireup-local, for debugging: the loaded rules, in the shape `PUT` accepts, or `"rules": null`. |
+
+```sh
+curl -X PUT http://127.0.0.1:4589/emulator/v1/projects/demo:securityRules \
+  -d '{"rules":{"files":[{"content":"rules_version = '"'"'2'"'"';\nservice cloud.firestore {}"}]}}'
+# -> {"enforced": false, "files": 1, "projectId": "demo", "sourceBytes": 47}
+```
+
+- **Rules are per project.** The Firestore surface answers for any project id
+  in a document name, so loading rules for `demo-a` leaves `demo-b` open.
+- **No rules loaded means open** — every request is served — which is the
+  documented behaviour of a local Firestore with no rules file.
+- **A load replaces**, never merges. A refused load (no body, not JSON, no
+  `rules.files`, an empty file) is a `400` and leaves the previous rules in
+  place.
+- **`"enforced": false`** in every response, and a startup / load warning, so a
+  loaded file is not mistaken for a protected database. It flips when the
+  evaluator lands.
+- The rules source is not parsed yet, so a syntax error is not reported at load.
+
+The caller a rule will see as `request.auth` is already read from each gRPC
+request's `authorization` metadata
+([`src/local/rules/request_auth.rs`](../../src/local/rules/request_auth.rs)): no
+header is signed out; `Bearer owner` — what Google's open-source server client
+libraries send to a local endpoint — is privileged and will bypass rules, as
+server client libraries do in production; and `Bearer <ID token>` is the user
+the token names, with every claim available as `request.auth.token`. An
+unreadable, expired, or wrong-project token is an error, not "signed out".
 
 ## Firebase Auth / Identity Platform
 

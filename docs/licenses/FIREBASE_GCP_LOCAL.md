@@ -1048,6 +1048,37 @@ not Google code. Its licences are recorded in
 | Independent-implementation blurb preserved where relevant | Yes — unchanged |
 | No production key material | Yes — tokens come from the user's command at run time; none committed, and none given to CI |
 
+### #PRNUM — Firestore Security Rules control plane
+
+`fireup local` can be given a Cloud Firestore Security Rules file, with
+`--rules-file` or with `PUT /emulator/v1/projects/{p}:securityRules`, and reads
+the caller of each gRPC request into a `RequestAuth`. The rules are stored, not
+evaluated: no request is decided by them yet. No dependency, proto, or npm
+package is added to the repository.
+
+#### What the implementation was written from
+
+| Source | Status | How it was used |
+|---|---|---|
+| [`@firebase/rules-unit-testing`](https://github.com/firebase/firebase-js-sdk/tree/main/packages/rules-unit-testing) 6.0.0, `loadFirestoreRules` | Open source (Apache-2.0), public repository | The control request: `PUT /emulator/v1/projects/{projectId}:securityRules` with body `{"rules":{"files":[{"content":...}]}}`, and that the client checks only for a success status and reports the response text otherwise. Read from the package's published source, then confirmed by running that client against this server; installed in a scratch directory, not added to the repository |
+| [Test your Cloud Firestore Security Rules](https://firebase.google.com/docs/firestore/security/test-rules-emulator) and [Build unit tests](https://firebase.google.com/docs/rules/unit-tests) | Published Google documentation | That a local Firestore with no rules loaded serves every request, and that rules are loaded per project from a test suite |
+| [Get started with Cloud Firestore Security Rules](https://firebase.google.com/docs/firestore/security/get-started) | Published Google documentation | That server client libraries bypass Security Rules — why `Bearer owner` is read as a privileged caller |
+| Google's open-source server client libraries (`@google-cloud/firestore`, `firebase-admin-node`, Apache-2.0) | Open source, public repositories | That they send `authorization: Bearer owner` to an endpoint named by `FIRESTORE_EMULATOR_HOST`. Already relied on by the measured auth rows (#80) |
+| [Firebase ID token claims](https://firebase.google.com/docs/auth/admin/verify-id-tokens) and [`request.auth`](https://firebase.google.com/docs/rules/rules-and-auth) | Published Google documentation | `request.auth.uid` from `sub`, and the claim set — custom claims included — as `request.auth.token` |
+| [Firebase Rules API `Ruleset.source`](https://firebase.google.com/docs/reference/rules/rest/v1/projects.rulesets#Ruleset) | Published Google documentation | That a ruleset is a list of `files`, each with `content` and an optional `name` |
+
+The success body, the `GET` of the same path, and the per-project keying are
+Fireup's own and are labelled so in `docs/local/README.md`; they copy nothing.
+
+| Checklist item | #PRNUM |
+|---|---|
+| No RE of proprietary binaries | Yes — public docs and the open-source `@firebase/rules-unit-testing` client, run as a client; the Emulator Suite was neither run nor inspected |
+| New deps/protos logged in this ledger | Yes — none added; the client used for verification ran from a scratch directory |
+| For a REST/JSON surface: public sources named | Yes — rowed above |
+| Undocumented behaviours deferred / listed unsupported | Yes — rules are not evaluated and not parsed, stated in `docs/local/README.md`, in every response (`"enforced": false`) and in the startup log; the success body and `GET` are labelled Fireup-local |
+| Independent-implementation blurb preserved where relevant | Yes — on `src/local/rules/mod.rs` |
+| No production key material | Yes — ID tokens stay unsigned; nothing signs or verifies a signature |
+
 ## Compliance checklist, per phase
 
 The PR checklist in `.cursor/rules/firebase-gcp-compliance.mdc`, answered as each

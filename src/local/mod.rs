@@ -32,6 +32,9 @@
 //! * **Auth** — email/password and anonymous sign-in, emulator-style ID tokens,
 //!   token refresh, and admin account CRUD. See [`auth`] for what is and is not
 //!   served.
+//! * **Security Rules** — a ruleset can be loaded per project, from
+//!   `--rules-file` or `PUT /emulator/v1/projects/{p}:securityRules`, but is not
+//!   evaluated yet: every request is still served. See [`rules`].
 
 pub mod auth;
 pub mod config;
@@ -44,6 +47,7 @@ pub mod names;
 mod postgres_filter;
 pub mod postgres_store;
 pub mod query;
+pub mod rules;
 pub mod seed;
 pub mod store;
 pub mod transactions;
@@ -62,6 +66,7 @@ pub use config::{LocalConfig, Service, DEFAULT_PORT};
 pub use datastore::DatastoreApi;
 pub use firestore::FirestoreApi;
 pub use postgres_store::PostgresStore;
+pub use rules::{RequestAuth, RulesEngine, Ruleset, SharedRules};
 pub use store::{MemoryStore, SharedStore, Store};
 pub use watch::WatchHub;
 
@@ -89,6 +94,9 @@ pub struct RunningServer {
     /// The change feed `Listen` streams are served from, so a caller can
     /// publish-adjacent inspection or shut the listeners down directly.
     pub watch: Arc<WatchHub>,
+    /// The Security Rules every service consults, shared with the control
+    /// endpoint that loads them.
+    pub rules: SharedRules,
     grpc: tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
     acceptor: tokio::task::JoinHandle<()>,
     shutdown: tokio::sync::watch::Sender<bool>,
@@ -153,6 +161,27 @@ pub async fn build_user_store(config: &LocalConfig) -> Result<SharedUserStore> {
     }
 }
 
+/// Build the rules handle, loading `--rules-file` into it if one was given.
+///
+/// A file that cannot be read, or that holds nothing, stops startup: serving
+/// with no rules after being asked for some would leave the project open
+/// without anyone deciding it should be.
+pub async fn build_rules(config: &LocalConfig) -> Result<SharedRules> {
+    let rules = Arc::new(RulesEngine::new());
+    if let Some(path) = &config.rules_file {
+        let content = tokio::fs::read_to_string(path)
+            .await
+            .with_context(|| format!("failed to read --rules-file {}", path.display()))?;
+        let ruleset = Ruleset::new(vec![rules::RulesFile {
+            name: Some(path.display().to_string()),
+            content,
+        }])
+        .map_err(|reason| anyhow::anyhow!("--rules-file {}: {reason}", path.display()))?;
+        rules.load(&config.project_id, ruleset);
+    }
+    Ok(rules)
+}
+
 /// Bind and start serving in background tasks, using `config`'s stores.
 ///
 /// Binding happens before returning so a caller (or a test) knows the port is
@@ -180,6 +209,7 @@ pub async fn spawn_with_stores(
     users: SharedUserStore,
 ) -> Result<RunningServer> {
     config.validate()?;
+    let rules = build_rules(&config).await?;
 
     // Wrapped once, here, so Firestore and Datastore write through the *same*
     // change feed: a Datastore commit has to reach a Firestore listener,
@@ -200,7 +230,8 @@ pub async fn spawn_with_stores(
         tokio::sync::mpsc::channel::<Result<TcpStream, std::io::Error>>(32);
 
     let grpc = {
-        let firestore_api = FirestoreApi::watching(store.clone(), watch.clone());
+        let firestore_api =
+            FirestoreApi::watching(store.clone(), watch.clone()).with_rules(rules.clone());
         let datastore_api = DatastoreApi::new(
             store.clone(),
             config.project_id.clone(),
@@ -245,6 +276,7 @@ pub async fn spawn_with_stores(
             auth: config.enables(Service::Auth).then(|| {
                 Arc::new(AuthApi::new(config.clone(), users.clone()))
             }),
+            rules: config.enables(Service::Firestore).then(|| rules.clone()),
         });
         let mut shutdown_rx = shutdown_rx.clone();
 
@@ -280,6 +312,7 @@ pub async fn spawn_with_stores(
         users,
         config,
         watch,
+        rules,
         grpc,
         acceptor,
         shutdown,
@@ -373,6 +406,16 @@ pub async fn serve(config: LocalConfig) -> Result<()> {
             "the auth service is for local development only: ID tokens are unsigned and \
              no API key or admin credential is checked"
         );
+    }
+    if let Some(path) = &config.rules_file {
+        info!(
+            "loaded security rules for project {} from {}",
+            config.project_id,
+            path.display()
+        );
+    }
+    if config.rules_file.is_some() && !server.rules.enforces() {
+        warn!("security rules are stored but not yet evaluated; every request is still served");
     }
     info!(
         "health: curl http://{}/health   discovery: curl http://{}/",

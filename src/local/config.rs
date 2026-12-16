@@ -4,6 +4,7 @@
 //! command alike so both agree on the project, database, and storage backend.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 /// Default port for `fireup local`.
 ///
@@ -91,6 +92,9 @@ pub struct LocalConfig {
     pub max_connections: usize,
     /// Services to enable.
     pub services: Vec<Service>,
+    /// Firestore Security Rules to load for `project_id` at startup. Without
+    /// it no rules are loaded and every request is served.
+    pub rules_file: Option<PathBuf>,
 }
 
 impl LocalConfig {
@@ -107,6 +111,7 @@ impl LocalConfig {
             postgres_url: None,
             max_connections: Self::DEFAULT_MAX_CONNECTIONS,
             services: vec![Service::Firestore, Service::Datastore, Service::Auth],
+            rules_file: None,
         }
     }
 
@@ -174,6 +179,11 @@ impl LocalConfig {
         }
         if self.max_connections == 0 {
             anyhow::bail!("--max-connections must be at least 1");
+        }
+        // Rules govern Firestore requests; loading them into a server that
+        // serves none would look like protection that is not there.
+        if self.rules_file.is_some() && !self.enables(Service::Firestore) {
+            anyhow::bail!("--rules-file needs the firestore service (--enable firestore)");
         }
         Ok(())
     }
@@ -250,6 +260,13 @@ mod tests {
                 .validate()
                 .expect_err(&format!("database id {bad:?} must be rejected"));
         }
+    }
+
+    #[test]
+    fn a_rules_file_without_firestore_is_refused() {
+        let mut config = config().with_only(Service::Datastore);
+        config.rules_file = Some("firestore.rules".into());
+        config.validate().expect_err("rules with no Firestore to apply them to");
     }
 
     #[test]

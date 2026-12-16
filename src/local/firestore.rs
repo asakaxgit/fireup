@@ -44,6 +44,7 @@ use tracing::debug;
 
 use crate::local::names::{parse_document_name, parse_parent_name};
 use crate::local::query::{self, Query};
+use crate::local::rules::{RulesEngine, SharedRules};
 use crate::local::store::{self, now_timestamp, Mutation, PendingWrite, SharedStore, WriteEffect};
 use crate::local::transactions::{Finish, Transactions};
 use crate::local::transforms;
@@ -334,6 +335,9 @@ pub struct FirestoreApi {
     /// reason: a write arriving on one connection has to reach a listener on
     /// another.
     watch: Arc<WatchHub>,
+    /// The Security Rules requests are checked against. Empty — every project
+    /// open — unless the server was given some.
+    rules: SharedRules,
 }
 
 impl FirestoreApi {
@@ -352,7 +356,18 @@ impl FirestoreApi {
             store,
             transactions: Arc::new(Transactions::new()),
             watch,
+            rules: Arc::new(RulesEngine::new()),
         }
+    }
+
+    /// Check requests against `rules`, shared with whatever loads them.
+    pub fn with_rules(mut self, rules: SharedRules) -> Self {
+        self.rules = rules;
+        self
+    }
+
+    pub fn rules(&self) -> &SharedRules {
+        &self.rules
     }
 
     pub fn store(&self) -> &SharedStore {

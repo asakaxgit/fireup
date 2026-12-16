@@ -197,6 +197,8 @@ AUTH: email/password sign-up and sign-in, anonymous sign-in, custom-token sign-i
 
 Storage is in-memory unless --postgres-url is given, in which case documents and accounts are stored in PostgreSQL and survive a restart.
 
+SECURITY RULES: a Firestore rules file can be loaded with --rules-file, or per project with PUT /emulator/v1/projects/{p}:securityRules (what @firebase/rules-unit-testing's loadFirestoreRules sends). Rules are stored but not yet evaluated: every request is still served.
+
 LOCAL DEVELOPMENT ONLY: the auth surface mints unsigned ID tokens and checks no API key or admin credential, so anything that can reach the port can act as any account. The default bind is loopback; keep it that way.")]
     Local {
         #[command(subcommand)]
@@ -242,6 +244,11 @@ LOCAL DEVELOPMENT ONLY: the auth surface mints unsigned ID tokens and checks no 
         /// PostgreSQL connection pool size
         #[arg(long, default_value_t = local::LocalConfig::DEFAULT_MAX_CONNECTIONS, global = true)]
         max_connections: usize,
+
+        /// Firestore Security Rules file to load for --project-id at startup.
+        /// Rules are stored but not yet evaluated: every request is still served
+        #[arg(long, value_name = "PATH", global = true)]
+        rules_file: Option<std::path::PathBuf>,
     },
 
     /// Proxy SDK traffic to a primary backend and mirror it to Fireup, reporting every difference
@@ -470,6 +477,7 @@ async fn main() -> Result<()> {
             database_id,
             enable,
             max_connections,
+            rules_file,
         } => {
             let addr: std::net::SocketAddr = format!("{host}:{port}")
                 .parse()
@@ -480,6 +488,7 @@ async fn main() -> Result<()> {
                 .with_database_id(database_id);
             config.postgres_url = postgres_url;
             config.max_connections = max_connections;
+            config.rules_file = rules_file;
             // clap keeps the default alongside repeated values, so de-duplicate
             // rather than enabling the same service twice.
             config.services = {
