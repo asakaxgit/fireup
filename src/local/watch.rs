@@ -10,7 +10,10 @@
 //!   them knowing a listener exists.
 //! - [`listen`] serves one `Listen` stream: it tracks the stream's targets,
 //!   answers each `AddTarget` with the target's current state, and then
-//!   forwards the feed.
+//!   forwards the feed. When the target's project has Security Rules, every
+//!   document it would send is checked first — `get` for a documents target,
+//!   `list` for a query — and a target with a denied document is removed with
+//!   `PERMISSION_DENIED` as its cause, on the snapshot or on any later change.
 //!
 //! The feed is **in-process**. With the Postgres store, a document written by
 //! *another* `fireup local` process (or by psql) does not reach these
@@ -33,6 +36,7 @@ use tracing::debug;
 
 use crate::local::names::{parse_document_name, parse_parent_name};
 use crate::local::query::{Prefilter, Query};
+use crate::local::rules::{Caller, Gate, Lookups, Method, SharedRules};
 use crate::local::store::{
     now_timestamp, Mutation, PendingWrite, SharedStore, Store, StoreResult, WriteEffect,
     WriteOutcome,
@@ -343,9 +347,17 @@ impl Tracked {
     }
 }
 
+/// Who a `Listen` stream is for, so that each of its targets can be checked
+/// against the rules of the database it names.
+pub struct Access {
+    pub rules: SharedRules,
+    pub caller: Caller,
+}
+
 /// One live target on one stream.
 struct ActiveTarget {
     tracked: Tracked,
+    gate: Gate,
     /// What the client has been told, as document name → `update_time`. A
     /// re-evaluation reports only what actually moved, so a write elsewhere in
     /// a watched collection does not resend the whole result set.
@@ -357,6 +369,7 @@ struct ActiveTarget {
 /// The state of one `Listen` stream.
 struct Session {
     store: SharedStore,
+    access: Access,
     out: mpsc::Sender<Result<ListenResponse, Status>>,
     targets: BTreeMap<i32, ActiveTarget>,
 }
@@ -473,17 +486,53 @@ fn build_target(target: &Target) -> Result<Tracked, Status> {
     }
 }
 
+impl Tracked {
+    /// The documents root of the database this target reads. A documents
+    /// target naming documents in more than one database is refused, since
+    /// it could not be checked against one database's rules.
+    fn root(&self) -> Result<String, Status> {
+        match self {
+            Tracked::Documents(names) => {
+                let mut roots = names
+                    .iter()
+                    .map(|name| parse_document_name(name).map(|parsed| parsed.root));
+                let first = roots
+                    .next()
+                    .unwrap_or_else(|| Err(Status::invalid_argument("no documents")))?;
+                for root in roots {
+                    if root? != first {
+                        return Err(Status::invalid_argument(
+                            "a documents target must name documents of one database",
+                        ));
+                    }
+                }
+                Ok(first)
+            }
+            Tracked::Query { parent, .. } => Ok(parse_parent_name(parent)?.root),
+        }
+    }
+}
+
 /// The documents a target matches right now, in the order the client should see
-/// them.
-async fn evaluate(store: &SharedStore, tracked: &Tracked) -> Result<Vec<Document>, Status> {
+/// them, checked through `gate` and then projected.
+async fn evaluate(
+    store: &SharedStore,
+    tracked: &Tracked,
+    gate: &Gate,
+) -> Result<Vec<Document>, Status> {
+    let now = now_timestamp();
     match tracked {
         Tracked::Documents(names) => {
             let mut found = Vec::with_capacity(names.len());
+            let mut lookups = Lookups::for_documents(names.len());
             for name in names {
+                let stored = store.get(name).await?;
+                gate.read(&mut lookups, Method::Get, name, stored.as_ref(), &now)
+                    .await?;
                 // A watched document that does not exist contributes nothing:
                 // the client learns it is absent from the `CURRENT` that
                 // arrives with no change for it.
-                if let Some(document) = store.get(name).await? {
+                if let Some(document) = stored {
                     found.push(document);
                 }
             }
@@ -507,7 +556,23 @@ async fn evaluate(store: &SharedStore, tracked: &Tracked) -> Result<Vec<Document
                     .scan_collection_filtered(parent, query.collection_id(), prefilter)
                     .await?
             };
-            Ok(query.evaluate(documents).documents)
+            // Checked whole, before the projection drops fields the rules
+            // may read.
+            let documents = query.evaluate_whole(documents).documents;
+            for document in &documents {
+                gate.read(
+                    &mut Lookups::for_documents(1),
+                    Method::List,
+                    &document.name,
+                    Some(document),
+                    &now,
+                )
+                .await?;
+            }
+            Ok(documents
+                .into_iter()
+                .map(|document| query.project(document))
+                .collect())
         }
     }
 }
@@ -580,6 +645,13 @@ impl Session {
             Ok(tracked) => tracked,
             Err(status) => return self.refuse(id, status).await,
         };
+        let gate = match tracked
+            .root()
+            .and_then(|root| Gate::new(&self.access.rules, &self.store, &self.access.caller, &root))
+        {
+            Ok(gate) => gate,
+            Err(status) => return self.refuse(id, status).await,
+        };
 
         // Re-adding a live id resets that target rather than erroring. It is
         // the state the client would reach by removing and re-adding it, and
@@ -589,6 +661,7 @@ impl Session {
             id,
             ActiveTarget {
                 tracked,
+                gate,
                 sent: BTreeMap::new(),
                 once: target.once,
             },
@@ -688,7 +761,7 @@ impl Session {
         let Some(active) = self.targets.get(&id) else {
             return Ok(Vec::new());
         };
-        let documents = evaluate(&self.store, &active.tracked).await?;
+        let documents = evaluate(&self.store, &active.tracked, &active.gate).await?;
 
         let current: BTreeMap<String, Option<Timestamp>> = documents
             .iter()
@@ -794,6 +867,37 @@ impl Session {
                 Some(Tracked::Documents(_))
             );
             if direct {
+                // The event carries the document, so it is checked as it is
+                // now rather than re-read.
+                let checked = match self.targets.get(&id) {
+                    Some(active) => {
+                        let stored = match event.change.as_ref() {
+                            Change::Written(document) => Some(document),
+                            Change::Removed(_) => None,
+                        };
+                        active
+                            .gate
+                            .read(
+                                &mut Lookups::for_documents(1),
+                                Method::Get,
+                                name,
+                                stored,
+                                &read_time,
+                            )
+                            .await
+                    }
+                    None => Ok(()),
+                };
+                if let Err(status) = checked {
+                    if !self.flush(std::mem::take(&mut responses)).await {
+                        return false;
+                    }
+                    self.targets.remove(&id);
+                    if !self.refuse(id, status).await {
+                        return false;
+                    }
+                    continue;
+                }
                 responses.extend(self.apply_direct(id, event, &read_time));
                 continue;
             }
@@ -859,6 +963,7 @@ pub fn listen(
     store: SharedStore,
     hub: &WatchHub,
     mut requests: Streaming<ListenRequest>,
+    access: Access,
 ) -> ReceiverStream<Result<ListenResponse, Status>> {
     // Subscribed before any target exists, so a write landing between a
     // target's snapshot read and its first event cannot be missed. It may be
@@ -904,6 +1009,7 @@ pub fn listen(
 
         let mut session = Session {
             store,
+            access,
             out,
             targets: BTreeMap::new(),
         };

@@ -73,13 +73,6 @@ pub fn route(method: &str, project: &str, body: &[u8], rules: Option<&RulesEngin
                     enforced = rules.enforces(),
                     "loaded Firestore security rules"
                 );
-                if !rules.enforces() {
-                    tracing::warn!(
-                        project,
-                        "security rules are stored but not yet evaluated; every request is \
-                         still served"
-                    );
-                }
                 (200, response)
             }
             Err(reason) => error(400, "INVALID_ARGUMENT", &reason),
@@ -164,7 +157,7 @@ mod tests {
         assert_eq!(response["projectId"], "demo");
         assert_eq!(response["files"], 1);
         assert_eq!(response["sourceBytes"], RULES.len());
-        assert_eq!(response["enforced"], false);
+        assert_eq!(response["enforced"], true);
 
         let replacement = format!("{RULES}// replaced\n");
         let (status, _) = route("PUT", "demo", &body(&replacement), Some(&rules));

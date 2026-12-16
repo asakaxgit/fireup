@@ -54,7 +54,7 @@ will talk plaintext to Fireup instead of production.
 | `--database-id` | `(default)` | Firestore's default database is literally `(default)`. Datastore clients use `""` for the same database. |
 | `--enable` | `firestore`, `datastore`, `auth` | Services to serve. Repeatable; closed set, so a typo is an error. |
 | `--max-connections` | `5` | PostgreSQL pool size. |
-| `--rules-file` | *(unset)* | Firestore Security Rules to load for `--project-id` at startup. Stored, **not yet evaluated** — see [Security Rules](#security-rules). |
+| `--rules-file` | *(unset)* | Firestore Security Rules to load for `--project-id` at startup, enforced on Firestore requests to it — see [Security Rules](#security-rules). |
 
 All three services are on by default. `--enable firestore` alone serves neither
 Datastore nor Auth, and a request to a disabled service says so rather than
@@ -703,20 +703,22 @@ whole entity is removed rather than some of its properties.
 - **No indexes and no index errors.** Production Firestore rejects some queries
   until a composite index exists; Fireup runs them. A query that works here can
   still need an index in production.
-- **No auth and no security rules enforcement.** Every request is served; an ID
-  token from the auth service is not required, checked, or consulted by the
-  Firestore data plane. Rules can be loaded but are not evaluated yet — see
-  [Security Rules](#security-rules). The two services share a port and a project
-  id, not an authorization model. Bind loopback only (the default).
+- **Rules only where they are loaded.** A project without Security Rules is
+  open: every request is served, and an ID token from the auth service is not
+  required. A project with rules is checked — see
+  [Security Rules](#security-rules) — but the tokens are unsigned, so rules
+  separate callers in a test suite, not attackers. Bind loopback only (the
+  default).
 - **In-memory unless `--postgres-url` is given**, in which case data survives a
   restart.
 
 ## Security Rules
 
-Cloud Firestore Security Rules can be **loaded** but are **not yet evaluated**:
-every request is still served, whatever the rules say. This is the control
-plane the evaluator will sit on, landed first so test suites that load rules
-already run against Fireup unchanged.
+Cloud Firestore Security Rules are **loaded per project and enforced** on the
+Firestore surface: a request to a project with rules is served only where an
+`allow` statement permits it, and answered `PERMISSION_DENIED` otherwise. The
+Datastore surface does not consult rules, as in production, where Datastore
+access is governed by IAM.
 
 | How | What it does |
 |---|---|
@@ -727,29 +729,30 @@ already run against Fireup unchanged.
 ```sh
 curl -X PUT http://127.0.0.1:4589/emulator/v1/projects/demo:securityRules \
   -d '{"rules":{"files":[{"content":"rules_version = '"'"'2'"'"';\nservice cloud.firestore {}"}]}}'
-# -> {"enforced": false, "files": 1, "projectId": "demo", "sourceBytes": 47}
+# -> {"enforced": true, "files": 1, "projectId": "demo", "sourceBytes": 47}
 ```
+
+### Loading
 
 - **Rules are per project.** The Firestore surface answers for any project id
   in a document name, so loading rules for `demo-a` leaves `demo-b` open.
 - **No rules loaded means open** — every request is served — which is the
-  documented behaviour of a local Firestore with no rules file.
+  documented behaviour of a local Firestore with no rules file. When some other
+  project does have rules, the first request to an open one logs a warning: a
+  mistyped project id would otherwise leave a test suite passing against an
+  unprotected database.
 - **A load replaces**, never merges. A refused load (no body, not JSON, no
   `rules.files`, an empty file, more than one file, a file that does not parse)
   is a `400` and leaves the previous rules in place.
-- **`"enforced": false`** in every response, and a startup / load warning, so a
-  loaded file is not mistaken for a protected database. It flips when the
-  evaluator lands.
-- **The source is parsed at load**, and a file that does not parse is refused
-  with its line and column — `rules.files[0]:3:11: unknown method \`reed\`; ...`
-  — rather than loaded as no rules. What is read: `rules_version` (`'1'`, the
-  default, or `'2'`), one `service cloud.firestore` block, nested `match`
-  blocks, `allow` with `get`, `list`, `read`, `create`, `update`, `delete` and
-  `write`, and `function` declarations. Anything else — another service, an
-  `allow` outside a `match`, an unknown statement or method — is refused rather
-  than skipped. Conditions and function bodies are checked only for closed
-  brackets and strings until the evaluator reads them, and for a statement
-  word (`allow`, `match`, `function`) that shows a `;` is missing before it.
+- **The source is parsed at load**, conditions and function bodies included,
+  and a file that does not parse is refused with its line and column —
+  `rules.files[0]:3:11: unknown method \`reed\`; ...` — rather than loaded as
+  no rules. What is read: `rules_version` (`'1'`, the default, or `'2'`), one
+  `service cloud.firestore` block, nested `match` blocks, `allow` with `get`,
+  `list`, `read`, `create`, `update`, `delete` and `write`, and `function`
+  declarations with `let` bindings and a `return`. Anything else — another
+  service, an `allow` outside a `match`, an unknown statement, method, escape or
+  type name — is refused rather than skipped.
 - **`match` paths** follow the public rules structure page: `{name}` matches
   one segment, `{name=**}` matches zero or more under `rules_version = '2'`
   (one or more, and only at the end of the path, under `'1'`), nested blocks
@@ -757,16 +760,110 @@ curl -X PUT http://127.0.0.1:4589/emulator/v1/projects/demo:securityRules \
   matches. Fireup-local restrictions, refused at load because no public
   source defines them: at most one `{name=**}` on a path, counting enclosing
   blocks; no wildcard name reused on the same path; `match` nesting at most
-  100 deep. Only one file per ruleset is read.
+  100 deep; an expression at most 100 levels deep, with brackets, calls and
+  unary operators nested at most 32 deep. Only one file per ruleset is read.
 
-The caller a rule will see as `request.auth` is already read from each gRPC
-request's `authorization` metadata
-([`src/local/rules/request_auth.rs`](../../src/local/rules/request_auth.rs)): no
-header is signed out; `Bearer owner` — what Google's open-source server client
-libraries send to a local endpoint — is privileged and will bypass rules, as
-server client libraries do in production; and `Bearer <ID token>` is the user
-the token names, with every claim available as `request.auth.token`. An
-unreadable, expired, or wrong-project token is an error, not "signed out".
+### Who is calling
+
+`request.auth` is read from each gRPC request's `authorization` metadata
+([`src/local/rules/request_auth.rs`](../../src/local/rules/request_auth.rs)),
+for the project named in the request's own resource name — never the server's
+`--project-id` — so a token minted for one project is not accepted for another.
+
+| Credential | Caller |
+|---|---|
+| none | signed out: `request.auth == null` |
+| `Bearer <ID token>` | the user the token names: `request.auth.uid`, and every claim as `request.auth.token` |
+| `Bearer owner` **from a loopback address** | a server client library (Admin SDK, `withSecurityRulesDisabled`): bypasses rules, as server client libraries do in production |
+| `Bearer owner` from anywhere else | `UNAUTHENTICATED` |
+| anything unreadable | `UNAUTHENTICATED`, not "signed out" |
+
+- **An ID token's** audience, issuer (when present) and subject are checked; a
+  token whose `sub` and `user_id` name different users is refused. **Expiry is
+  not checked**: the `authenticatedContext` tokens `@firebase/rules-unit-testing`
+  builds carry an `exp` of an hour after an `iat` of 0, and since nothing signs
+  these tokens anyone could mint one that has not expired, so the check would
+  protect nothing and refuse every rules test.
+- **`Bearer owner` is a constant** anyone can send, which is why it is honoured
+  only from loopback. `fireup shadow` forwards a client's `authorization` as it
+  arrived, from the proxy's own loopback connection, so a client of a shadow
+  bound to a non-loopback address can bypass the shadow copy's rules. The
+  shadow only ever answers with the primary's response.
+- **The loopback check does not cover the rules themselves.** The `PUT
+  :securityRules` endpoint takes any peer, as it must for a server published
+  from a container, so on a non-loopback bind a caller refused `Bearer owner`
+  can replace the rules with `allow read, write: if true` instead.
+- Credentials are not read at all for a project with no rules.
+
+### What is enforced
+
+| Request | Checked as |
+|---|---|
+| `GetDocument`, `BatchGetDocuments` | `get` per document, with `resource` `null` for one that does not exist. One denied document fails the call. |
+| `RunQuery`, `ListDocuments` | `list` per document returned, before any `select` or mask. One denied document fails the query: rules are not filters. |
+| `Listen` | per target: `get` per document of a documents target, `list` per document of a query target, on the first snapshot and on every change. A denied target is removed with `PERMISSION_DENIED` as its cause; the stream's other targets carry on. |
+| `CreateDocument`, `UpdateDocument`, `DeleteDocument`, `Commit` | `create`, `update` or `delete` per write — `create` when the document does not exist, `update` when it does — all checked before any is applied. One denied write fails the commit with nothing written. |
+| `BatchWrite` | each write on its own; a denied write fails only its own slot. |
+| `ListCollectionIds` | no rule method applies, so only a server client library is served. |
+| `BeginTransaction`, `Rollback` | no document, nothing to check. |
+
+- **Default deny.** A request no `allow` statement covers is denied, as is one
+  whose every condition is `false`, not a bool, or an error.
+- **`request.resource`** is the document exactly as the write will leave it —
+  a merge over the stored fields, with `serverTimestamp()`, `increment()` and
+  the array transforms applied — computed by the same code the commit runs.
+  `request.time` is the commit time at the millisecond precision
+  `serverTimestamp()` resolves to, so
+  `request.resource.data.createdAt == request.time` holds for one.
+- **A checked write is pinned** to the document state it was checked against:
+  if another write changes that document before the commit lands, the commit
+  aborts (`ABORTED`) rather than applying a write the rules never saw.
+- **One request, one database.** A batch naming documents in more than one
+  database is `INVALID_ARGUMENT`, since it could not be checked against one
+  set of rules.
+- A denial says why, after the standard
+  `Missing or insufficient permissions.` — the method, the path, and the
+  condition that failed — to make a failing rules test quick to read.
+
+### Expression support
+
+| | Served |
+|---|---|
+| **Variables** | `request.auth` (`.uid`, `.token.*`), `request.resource` (`.data`, `.id`, `.__name__`), `request.time`, `request.method`, `request.path`, `resource` (same shape as `request.resource`), every `match` wildcard |
+| **Literals** | `null`, `true`/`false`, ints, floats, `'strings'`/`"strings"`, `[lists]`, `{'maps': ...}`, paths such as `/databases/$(database)/documents/users/$(request.auth.uid)` |
+| **Operators** | `.` `[]` `!` unary `-` `*` `/` `%` `+` `-` `<` `<=` `>` `>=` `==` `!=` `in` `is` `&&` `\|\|` `? :`, with `error && false` = `false` and `error \|\| true` = `true` |
+| **Functions** | `function` with parameters, `let` and `return`, called up to 20 deep; `get()` and `exists()` on documents of the request's own database, at most 10 documents per single-document request and 20 per multi-document one; `int()`, `float()`, `string()`, `path()`, `debug()` |
+| **Methods** | string `size` `lower` `upper` `trim`; list `size` `hasAll` `hasAny` `hasOnly` `concat`; map `size` `keys` `values` `get(key, default)`; bytes `size` |
+
+Deferred — each evaluates to an error, and so denies, rather than to a guess:
+
+- `request.query` (`limit`, `offset`, `orderBy`). A query is checked document
+  by document instead of being proved safe from its constraints, so a query
+  production would refuse because it *could* return a denied document is
+  served here as long as it *does* not.
+- `getAfter()` and `existsAfter()`.
+- Map `diff()` and `affectedKeys()`, string `matches()`, `split()` and
+  `replace()`, list `toSet()`, `join()` and `removeAll()`, sets.
+- `timestamp` and `duration` methods and arithmetic, `math.*`, `hashing.*`,
+  `latlng.*`. Timestamps compare with `<` `==` and friends.
+- A `function` declared directly in the `service` block cannot see `match`
+  wildcards; one declared in a `match` block sees every wildcard on the path
+  it is evaluated for, including those of nested blocks below its own.
+- `get()` and `exists()` see the database as it was before the request; a
+  write earlier in the same batch is not visible to them.
+- A transaction's reads are checked when they are made; its commit's writes
+  are checked like any other commit.
+- A `Listen` target keeps the rules its project had when the target was added.
+  A target opened before rules are loaded stays open, and one opened before a
+  replacement keeps the old rules. Load rules before opening listeners.
+
+### Not covered
+
+- **Datastore** — no rules, as in production.
+- **The HTTP surface** does not check `Host`, so a page loaded from another
+  origin could reach the unauthenticated control endpoints (`:securityRules`,
+  the auth emulator's admin paths) through DNS rebinding. Bind loopback only,
+  and do not browse untrusted sites with a server running, until it does.
 
 ## Firebase Auth / Identity Platform
 

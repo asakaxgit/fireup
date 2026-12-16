@@ -17,16 +17,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--rules-file` at startup or per project with
   `PUT /emulator/v1/projects/{p}:securityRules` — the request
   `@firebase/rules-unit-testing`'s `loadFirestoreRules` sends — and read back
-  with a Fireup-local `GET` of the same path. Rules are stored but **not yet
-  evaluated**: every request is still served, and every response and the
-  startup log say so. The caller is read from gRPC `authorization` metadata
-  into a `RequestAuth` the evaluator will use.
+  with a Fireup-local `GET` of the same path. The caller is read from gRPC
+  `authorization` metadata into a `RequestAuth`.
 - `fireup local` parses a loaded Firestore Security Rules file and refuses one
   that does not parse — with its line and column — instead of storing it. The
   parsed `match` tree finds the `allow` statements that apply to a document
   path and method, with `{id}` and `{path=**}` wildcards bound under
   `rules_version` `'1'` and `'2'` semantics, and each Firestore RPC is mapped
-  to the rule method it will be checked with. Rules are still not evaluated.
+  to the rule method it will be checked with.
+- `fireup local` enforces loaded Firestore Security Rules. A project with rules
+  serves a Firestore request only where an `allow` statement permits it and
+  answers `PERMISSION_DENIED` otherwise, before a denied write reaches the store
+  or a denied document is returned; a project without rules stays open. Reads,
+  queries (refused whole when any result is denied), `Listen` targets, commits,
+  batch writes and the single-document RPCs are all checked. Conditions are
+  parsed at load and evaluated with `request.auth`, `request.resource`,
+  `resource`, comparisons, `&&` `||` `!` `in` `is`, `get()` / `exists()`, and
+  declared functions; what is not served yet evaluates to an error and denies,
+  and is listed in `docs/local/README.md`. `Bearer owner` bypasses rules only
+  from a loopback address, an ID token is checked against the project the
+  request names, and a token whose `sub` and `user_id` disagree is refused.
+  The Datastore surface does not consult rules.
 - `fireup shadow`, a proxy for testing Fireup on an application's real
   traffic. It forwards each Firestore and Datastore gRPC call to the primary
   backend and answers with the primary's response. It sends the same call to

@@ -33,8 +33,8 @@
 //!   token refresh, and admin account CRUD. See [`auth`] for what is and is not
 //!   served.
 //! * **Security Rules** — a ruleset can be loaded per project, from
-//!   `--rules-file` or `PUT /emulator/v1/projects/{p}:securityRules`, but is not
-//!   evaluated yet: every request is still served. See [`rules`].
+//!   `--rules-file` or `PUT /emulator/v1/projects/{p}:securityRules`, and is
+//!   enforced on the Firestore surface. See [`rules`].
 
 pub mod auth;
 pub mod config;
@@ -414,8 +414,11 @@ pub async fn serve(config: LocalConfig) -> Result<()> {
             path.display()
         );
     }
-    if config.rules_file.is_some() && !server.rules.enforces() {
-        warn!("security rules are stored but not yet evaluated; every request is still served");
+    if config.rules_file.is_some() && config.enables(Service::Datastore) {
+        info!(
+            "security rules apply to the Firestore surface only; Datastore requests are not \
+             checked against them, as in production"
+        );
     }
     info!(
         "health: curl http://{}/health   discovery: curl http://{}/",

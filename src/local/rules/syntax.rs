@@ -17,10 +17,10 @@
 //! }
 //! ```
 //!
-//! Conditions and function bodies are kept as source text: checking that
-//! brackets and strings close is all this module does to them. Evaluating them
-//! is the expression evaluator's job, which is why nothing here decides a
-//! request.
+//! Conditions and function bodies are read into expression trees by
+//! [`super::expr`], so a condition the evaluator could not read refuses the
+//! file here, with its line and column. Nothing in this module decides a
+//! request; [`super::eval`] does.
 //!
 //! Anything the parser does not recognise refuses the whole file, with a line
 //! and column. A ruleset that half-loads would protect less than its author
@@ -28,6 +28,7 @@
 
 use std::fmt;
 
+use super::expr::{self, Expr, ExprError};
 use super::method::{AllowMethod, Method};
 use super::path::{match_path, Bindings, PathPattern, RulesVersion, Segment};
 
@@ -66,21 +67,24 @@ impl Allow {
     }
 }
 
-/// A condition's source text and where it starts.
+/// A condition: its source text, where it starts, and what it parsed to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Condition {
     pub source: String,
     pub line: usize,
     pub column: usize,
+    pub expr: Expr,
 }
 
-/// A `function` declaration. Its body is kept as source text.
+/// A `function` declaration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Function {
     pub name: String,
     pub params: Vec<String>,
-    /// Everything between the body's braces.
+    /// Everything between the body's braces, as source text.
     pub body: String,
+    /// What the body parsed to.
+    pub parsed: expr::Body,
     pub line: usize,
 }
 
@@ -325,6 +329,12 @@ impl<'s> Parser<'s> {
 
     fn error_here(&self, message: String) -> ParseError {
         self.error_at(self.pos, message)
+    }
+
+    /// An expression error, placed in the file: `start` is where the source
+    /// the expression parser read begins.
+    fn expr_error(&self, start: usize, error: ExprError) -> ParseError {
+        self.error_at(start + error.offset, error.message)
     }
 
     /// What is at `at`, for an error message: a word, a character, or the end.
@@ -761,11 +771,13 @@ impl<'s> Parser<'s> {
         if source.is_empty() {
             return Err(self.error_at(start, "expected a condition after `if`".to_string()));
         }
+        let expr = expr::parse(source).map_err(|error| self.expr_error(start, error))?;
         let (line, column) = self.position(start);
         Ok(Condition {
             source: source.to_string(),
             line,
             column,
+            expr,
         })
     }
 
@@ -800,10 +812,12 @@ impl<'s> Parser<'s> {
         if !returns {
             return Err(self.error_at(at, format!("function `{name}` has no `return`")));
         }
+        let parsed = expr::parse_body(body).map_err(|error| self.expr_error(body_at, error))?;
         Ok(Function {
             name,
             params,
             body: body.trim().to_string(),
+            parsed,
             line: self.line_at(at),
         })
     }

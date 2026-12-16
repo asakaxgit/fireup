@@ -31,6 +31,11 @@
 //! message naming the phase that will add it, so an SDK failure is immediately
 //! legible instead of looking like a hang or a protocol error.
 //!
+//! When the addressed project has Security Rules loaded, every RPC passes the
+//! documents it reads or writes through a [`Gate`] first: a denied read
+//! returns nothing, and a denied write leaves the store untouched. See
+//! [`enforce`](crate::local::rules::enforce).
+//!
 //! This is an independent implementation of a published API contract. No
 //! Firebase Emulator Suite code or behaviour was reverse-engineered; see
 //! `.cursor/rules/firebase-gcp-compliance.mdc`.
@@ -44,7 +49,7 @@ use tracing::debug;
 
 use crate::local::names::{parse_document_name, parse_parent_name};
 use crate::local::query::{self, Query};
-use crate::local::rules::{RulesEngine, SharedRules};
+use crate::local::rules::{Caller, Gate, Lookups, Method, RulesEngine, SharedRules, Writes};
 use crate::local::store::{self, now_timestamp, Mutation, PendingWrite, SharedStore, WriteEffect};
 use crate::local::transactions::{Finish, Transactions};
 use crate::local::transforms;
@@ -382,18 +387,35 @@ impl FirestoreApi {
         &self.watch
     }
 
-    /// Apply one write and report the time it landed and what its transforms
-    /// resolved to.
+    /// The rules gate for a request from `caller` to the database whose
+    /// documents root is `root`.
+    fn gate(&self, caller: &Caller, root: &str) -> Result<Gate, Status> {
+        Gate::new(&self.rules, &self.store, caller, root)
+    }
+
+    /// Apply one write, checked through `gate`, and report the time it landed
+    /// and what its transforms resolved to.
     ///
     /// The single-document RPCs all go through the batch commit path, so there
     /// is one implementation of precondition handling and `create_time`
     /// preservation rather than one per RPC.
-    async fn apply_one(&self, write: PendingWrite) -> Result<(Timestamp, WriteEffect), Status> {
+    async fn apply_one(
+        &self,
+        gate: &Gate,
+        write: PendingWrite,
+    ) -> Result<(Timestamp, WriteEffect), Status> {
         let now = now_timestamp();
-        let effects = self.store.commit(vec![write], now.clone()).await?;
+        let mut checked = Writes::default();
+        gate.write(&mut Lookups::for_documents(1), &mut checked, &write, &now)
+            .await?;
+        // The guards pinning what the write was checked against go first, so
+        // the write is the last effect.
+        let mut batch = checked.into_guards();
+        batch.push(write);
+        let effects = self.store.commit(batch, now.clone()).await?;
         let effect = effects
             .into_iter()
-            .next()
+            .last()
             .ok_or_else(|| Status::internal("a one-write commit returned no write effect"))?;
         Ok((now, effect))
     }
@@ -417,6 +439,7 @@ impl Firestore for FirestoreApi {
         &self,
         request: Request<GetDocumentRequest>,
     ) -> Result<Response<Document>, Status> {
+        let caller = Caller::of(&request);
         let request = request.into_inner();
         debug!(name = %request.name, "GetDocument");
 
@@ -437,11 +460,21 @@ impl Firestore for FirestoreApi {
             }
         }
 
-        let name = parse_document_name(&request.name)?.full();
+        let parsed = parse_document_name(&request.name)?;
+        let name = parsed.full();
+        let gate = self.gate(&caller, &parsed.root)?;
         // Parsed before the read, so a malformed field path is reported as the
         // bad request it is rather than as a missing document.
         let mask = parse_mask(&request.mask)?;
         let found = self.store.get(&name).await?;
+        gate.read(
+            &mut Lookups::for_documents(1),
+            Method::Get,
+            &name,
+            found.as_ref(),
+            &now_timestamp(),
+        )
+        .await?;
         if let Some(token) = &transaction {
             // Recorded whether or not the document exists: "it is not there"
             // is a fact this transaction may be about to act on.
@@ -466,6 +499,7 @@ impl Firestore for FirestoreApi {
         &self,
         request: Request<CreateDocumentRequest>,
     ) -> Result<Response<Document>, Status> {
+        let caller = Caller::of(&request);
         let request = request.into_inner();
         debug!(
             parent = %request.parent,
@@ -484,6 +518,7 @@ impl Firestore for FirestoreApi {
         }
 
         let parent = parse_parent_name(&request.parent)?;
+        let gate = self.gate(&caller, &parent.root)?;
         let mut document = request
             .document
             .ok_or_else(|| Status::invalid_argument("document is required"))?;
@@ -506,10 +541,13 @@ impl Firestore for FirestoreApi {
 
         // `exists: false` rather than a contains() check: the store enforces it
         // inside the write, so two concurrent creates cannot both succeed.
-        self.apply_one(PendingWrite::guarded(
-            Mutation::Put(document),
-            Some(store::Precondition::Exists(false)),
-        ))
+        self.apply_one(
+            &gate,
+            PendingWrite::guarded(
+                Mutation::Put(document),
+                Some(store::Precondition::Exists(false)),
+            ),
+        )
         .await?;
 
         Ok(Response::new(self.read_back(&name, &request.mask).await?))
@@ -519,13 +557,16 @@ impl Firestore for FirestoreApi {
         &self,
         request: Request<UpdateDocumentRequest>,
     ) -> Result<Response<Document>, Status> {
+        let caller = Caller::of(&request);
         let request = request.into_inner();
         let document = request
             .document
             .ok_or_else(|| Status::invalid_argument("document is required"))?;
         debug!(name = %document.name, "UpdateDocument");
 
-        let name = parse_document_name(&document.name)?.full();
+        let parsed = parse_document_name(&document.name)?;
+        let gate = self.gate(&caller, &parsed.root)?;
+        let name = parsed.full();
         let mutation = match &request.update_mask {
             None => Mutation::Put(Document {
                 name: name.clone(),
@@ -537,10 +578,10 @@ impl Firestore for FirestoreApi {
             },
         };
 
-        self.apply_one(PendingWrite::guarded(
-            mutation,
-            precondition(&request.current_document)?,
-        ))
+        self.apply_one(
+            &gate,
+            PendingWrite::guarded(mutation, precondition(&request.current_document)?),
+        )
         .await?;
 
         Ok(Response::new(self.read_back(&name, &request.mask).await?))
@@ -550,14 +591,21 @@ impl Firestore for FirestoreApi {
         &self,
         request: Request<DeleteDocumentRequest>,
     ) -> Result<Response<()>, Status> {
+        let caller = Caller::of(&request);
         let request = request.into_inner();
         debug!(name = %request.name, "DeleteDocument");
 
-        let name = parse_document_name(&request.name)?.full();
-        self.apply_one(PendingWrite::guarded(
-            Mutation::Delete { name },
-            precondition(&request.current_document)?,
-        ))
+        let parsed = parse_document_name(&request.name)?;
+        let gate = self.gate(&caller, &parsed.root)?;
+        self.apply_one(
+            &gate,
+            PendingWrite::guarded(
+                Mutation::Delete {
+                    name: parsed.full(),
+                },
+                precondition(&request.current_document)?,
+            ),
+        )
         .await?;
         Ok(Response::new(()))
     }
@@ -568,6 +616,7 @@ impl Firestore for FirestoreApi {
         &self,
         request: Request<BatchGetDocumentsRequest>,
     ) -> Result<Response<Self::BatchGetDocumentsStream>, Status> {
+        let caller = Caller::of(&request);
         let request = request.into_inner();
         debug!(count = request.documents.len(), "BatchGetDocuments");
 
@@ -600,14 +649,32 @@ impl Firestore for FirestoreApi {
         );
 
         let read_time = now_timestamp();
-        // Resolve eagerly so a bad resource name fails the call rather than
-        // poisoning the stream mid-flight.
+        // Every document is checked against the rules of the first one's
+        // database, and a document in another database is refused.
+        let gate = match request.documents.first() {
+            Some(first) => Some(self.gate(&caller, &parse_document_name(first)?.root)?),
+            None => None,
+        };
+        let mut lookups = Lookups::for_documents(request.documents.len());
+        // Resolve eagerly so a bad resource name or a denied document fails
+        // the call rather than poisoning the stream mid-flight.
         let mut responses = Vec::with_capacity(request.documents.len());
         let mut found = Vec::new();
         let mut absent = Vec::new();
         for name in &request.documents {
             let name = parse_document_name(name)?.full();
-            let result = match self.store.get(&name).await? {
+            let stored = self.store.get(&name).await?;
+            if let Some(gate) = &gate {
+                gate.read(
+                    &mut lookups,
+                    Method::Get,
+                    &name,
+                    stored.as_ref(),
+                    &read_time,
+                )
+                .await?;
+            }
+            let result = match stored {
                 Some(document) => {
                     found.push(document.clone());
                     let mut masked = document;
@@ -655,6 +722,7 @@ impl Firestore for FirestoreApi {
         &self,
         request: Request<CommitRequest>,
     ) -> Result<Response<CommitResponse>, Status> {
+        let caller = Caller::of(&request);
         let request = request.into_inner();
         debug!(writes = request.writes.len(), "Commit");
 
@@ -666,6 +734,21 @@ impl Firestore for FirestoreApi {
             .map(pending_write)
             .collect::<Result<_, Status>>()?;
 
+        // Every write is checked before anything is committed, so one denied
+        // write fails the whole batch with nothing applied. The guards they
+        // leave pin each document at the state it was checked against.
+        let now = now_timestamp();
+        let mut guards = Vec::new();
+        if let Some(first) = writes.first() {
+            let gate = self.gate(&caller, &parse_document_name(first.mutation.name())?.root)?;
+            let mut lookups = Lookups::for_documents(writes.len());
+            let mut checked = Writes::default();
+            for write in &writes {
+                gate.write(&mut lookups, &mut checked, write, &now).await?;
+            }
+            guards = checked.into_guards();
+        }
+
         // A transaction's read set is checked in the same store transaction as
         // its writes, so a document that changed since it was read aborts the
         // commit instead of being overwritten.
@@ -676,13 +759,14 @@ impl Firestore for FirestoreApi {
                 .finish(&request.transaction, Finish::Commit)?
         };
         let applied = writes.len();
+        batch.extend(guards);
         batch.extend(writes);
 
-        let now = now_timestamp();
         let mut effects = self.store.commit(batch, now.clone()).await?;
 
-        // The read set's verifications were prepended to the batch, so the
-        // caller's own writes — and their transform results — are the tail.
+        // The read set's verifications and the rules guards were prepended to
+        // the batch, so the caller's own writes — and their transform
+        // results — are the tail.
         let verified = effects.len().saturating_sub(applied);
         effects.drain(..verified);
 
@@ -696,6 +780,7 @@ impl Firestore for FirestoreApi {
         &self,
         request: Request<ListDocumentsRequest>,
     ) -> Result<Response<ListDocumentsResponse>, Status> {
+        let caller = Caller::of(&request);
         let request = request.into_inner();
         debug!(
             parent = %request.parent,
@@ -723,6 +808,7 @@ impl Firestore for FirestoreApi {
         }
 
         let parent = parse_parent_name(&request.parent)?;
+        let gate = self.gate(&caller, &parent.root)?;
         // An empty collection_id means "every collection under this parent",
         // which the published contract allows.
         let collections = if request.collection_id.is_empty() {
@@ -773,14 +859,30 @@ impl Firestore for FirestoreApi {
         // One order for the whole response, since several collections may have
         // contributed to it.
         documents.sort_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
-        for document in &mut documents {
-            apply_mask(document, &request.mask)?;
-        }
+        let mask = parse_mask(&request.mask)?;
 
-        let (documents, next_page_token) =
+        let (mut documents, next_page_token) =
             paginate(documents, request.page_size, &request.page_token, |document| {
                 document.name.clone()
             })?;
+
+        // Checked unmasked, so rules see every field; a "missing" document
+        // was never written, so its rules see no `resource`.
+        let now = now_timestamp();
+        for document in &documents {
+            let stored = document.create_time.is_some().then_some(document);
+            gate.read(
+                &mut Lookups::for_documents(1),
+                Method::List,
+                &document.name,
+                stored,
+                &now,
+            )
+            .await?;
+        }
+        for document in &mut documents {
+            apply_parsed_mask(document, &mask);
+        }
 
         Ok(Response::new(ListDocumentsResponse {
             documents,
@@ -819,6 +921,7 @@ impl Firestore for FirestoreApi {
         &self,
         request: Request<RunQueryRequest>,
     ) -> Result<Response<Self::RunQueryStream>, Status> {
+        let caller = Caller::of(&request);
         let request = request.into_inner();
         debug!(parent = %request.parent, "RunQuery");
 
@@ -851,6 +954,7 @@ impl Firestore for FirestoreApi {
         }
 
         let parent = parse_parent_name(&request.parent)?;
+        let gate = self.gate(&caller, &parent.root)?;
         let structured = match &request.query_type {
             Some(QueryType::StructuredQuery(query)) => query,
             None => return Err(Status::invalid_argument("RunQuery needs a structured_query")),
@@ -877,7 +981,22 @@ impl Firestore for FirestoreApi {
                 .scan_collection_filtered(&parent.full(), query.collection_id(), prefilter)
                 .await?
         };
-        let results = query.evaluate(documents);
+        let mut results = query.evaluate_whole(documents);
+
+        // Each document the query returns is checked with `list`, whole,
+        // before the projection drops fields its rules may read. One denied
+        // document refuses the query: rules are not filters.
+        let now = now_timestamp();
+        for document in &results.documents {
+            gate.read(
+                &mut Lookups::for_documents(1),
+                Method::List,
+                &document.name,
+                Some(document),
+                &now,
+            )
+            .await?;
+        }
 
         if let Some(token) = &transaction {
             // Every document the query returned joins the read set, so a
@@ -887,6 +1006,11 @@ impl Firestore for FirestoreApi {
             self.transactions
                 .record_reads(token, &results.documents, &[])?;
         }
+        results.documents = results
+            .documents
+            .into_iter()
+            .map(|document| query.project(document))
+            .collect();
 
         let read_time = now_timestamp();
         let mut responses: Vec<RunQueryResponse> = results
@@ -962,6 +1086,7 @@ impl Firestore for FirestoreApi {
         request: Request<tonic::Streaming<ListenRequest>>,
     ) -> Result<Response<Self::ListenStream>, Status> {
         debug!("Listen");
+        let caller = Caller::of(&request);
 
         // The stream is accepted unconditionally and each target is validated
         // as it arrives: a target this server cannot serve is reported as a
@@ -972,6 +1097,10 @@ impl Firestore for FirestoreApi {
             self.store.clone(),
             &self.watch,
             request.into_inner(),
+            watch::Access {
+                rules: self.rules.clone(),
+                caller,
+            },
         )))
     }
 
@@ -979,6 +1108,7 @@ impl Firestore for FirestoreApi {
         &self,
         request: Request<ListCollectionIdsRequest>,
     ) -> Result<Response<ListCollectionIdsResponse>, Status> {
+        let caller = Caller::of(&request);
         let request = request.into_inner();
         debug!(parent = %request.parent, "ListCollectionIds");
 
@@ -990,6 +1120,8 @@ impl Firestore for FirestoreApi {
         }
 
         let parent = parse_parent_name(&request.parent)?;
+        self.gate(&caller, &parent.root)?
+            .unmapped("ListCollectionIds")?;
         let ids = self.store.child_segments(&parent.full()).await?;
         let (collection_ids, next_page_token) =
             paginate(ids, request.page_size, &request.page_token, Clone::clone)?;
@@ -1004,6 +1136,7 @@ impl Firestore for FirestoreApi {
         &self,
         request: Request<BatchWriteRequest>,
     ) -> Result<Response<BatchWriteResponse>, Status> {
+        let caller = Caller::of(&request);
         let request = request.into_inner();
         debug!(writes = request.writes.len(), "BatchWrite");
 
@@ -1014,9 +1147,18 @@ impl Firestore for FirestoreApi {
         let mut statuses = Vec::with_capacity(request.writes.len());
 
         for write in &request.writes {
+            // Each write is checked on its own too, against its own
+            // database's rules, and a denied one fails only its own slot.
             let outcome = match pending_write(write) {
                 Err(status) => Err(status),
-                Ok(pending) => self.apply_one(pending).await,
+                Ok(pending) => {
+                    match parse_document_name(pending.mutation.name())
+                        .and_then(|name| self.gate(&caller, &name.root))
+                    {
+                        Ok(gate) => self.apply_one(&gate, pending).await,
+                        Err(status) => Err(status),
+                    }
+                }
             };
             match outcome {
                 Ok((now, effect)) => {
