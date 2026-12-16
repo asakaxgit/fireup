@@ -1,0 +1,245 @@
+//! `fireup local` Security Rules control plane, over a real socket.
+//!
+//! The request here is byte-for-byte the shape the open-source
+//! `@firebase/rules-unit-testing` client's `loadFirestoreRules` sends: a `PUT`
+//! of `{"rules":{"files":[{"content":...}]}}` with the text/plain content type
+//! `fetch` gives a string body. The unit tests in `src/local/rules/` cover the
+//! handler; this file proves the wire, startup loading, and that loading rules
+//! leaves Firestore serving exactly what it served before.
+
+use std::net::SocketAddr;
+
+use fireup::local;
+use fireup::protos::google::firestore::v1::{
+    firestore_client::FirestoreClient, value::ValueType, CreateDocumentRequest, Document,
+    GetDocumentRequest, Value,
+};
+use serde_json::{json, Value as Json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+const PROJECT: &str = "fireup-rules-test";
+
+/// Denies everything once enforced. Loading it must change nothing yet.
+const DENY_ALL: &str = "rules_version = '2';\n\
+                        service cloud.firestore {\n  match /databases/{database}/documents {\n    \
+                        match /{document=**} {\n      allow read, write: if false;\n    }\n  }\n}\n";
+
+async fn start(config: local::LocalConfig) -> local::RunningServer {
+    local::spawn(config).await.expect("server binds")
+}
+
+fn config() -> local::LocalConfig {
+    local::LocalConfig::in_memory("127.0.0.1:0".parse().expect("valid bind address"))
+        .with_project_id(PROJECT)
+}
+
+fn rules_path(project: &str) -> String {
+    format!("/emulator/v1/projects/{project}:securityRules")
+}
+
+fn rules_body(content: &str) -> String {
+    json!({ "rules": { "files": [{ "content": content }] } }).to_string()
+}
+
+/// Send one request the way `fetch` does for a string body, and read the
+/// status and JSON body back.
+async fn send(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, Json) {
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Content-Type: text/plain;charset=UTF-8\r\n\
+         Content-Length: {length}\r\n\
+         \r\n\
+         {body}",
+        length = body.len(),
+    );
+    stream.write_all(request.as_bytes()).await.expect("write");
+    stream.flush().await.expect("flush");
+
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).await.expect("read");
+    let (head, body) = raw
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("malformed response: {raw:?}"));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("no status code in {head:?}"));
+    let body = serde_json::from_str(body)
+        .unwrap_or_else(|error| panic!("body is not JSON ({error}): {body:?}"));
+    (status, body)
+}
+
+#[tokio::test]
+async fn load_firestore_rules_request_is_accepted_and_replaces() {
+    let server = start(config()).await;
+
+    let (status, body) = send(
+        server.addr,
+        "PUT",
+        &rules_path(PROJECT),
+        &rules_body(DENY_ALL),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["enforced"], false);
+    assert_eq!(
+        server.rules.ruleset(PROJECT).expect("loaded").files()[0].content,
+        DENY_ALL
+    );
+
+    let replacement = DENY_ALL.replace("if false", "if true");
+    let (status, _) = send(
+        server.addr,
+        "PUT",
+        &rules_path(PROJECT),
+        &rules_body(&replacement),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, body) = send(server.addr, "GET", &rules_path(PROJECT), "").await;
+    assert_eq!(status, 200);
+    assert_eq!(body["rules"]["files"][0]["content"], replacement.as_str());
+
+    server.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn a_load_without_a_body_is_a_4xx_and_another_project_stays_open() {
+    let server = start(config()).await;
+
+    let (status, body) = send(server.addr, "PUT", &rules_path(PROJECT), "").await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["status"], "INVALID_ARGUMENT");
+    assert!(server.rules.ruleset(PROJECT).is_none());
+
+    // The Firestore surface answers for any project, so rules are per project:
+    // loading them for one leaves the configured one open.
+    let (status, _) = send(
+        server.addr,
+        "PUT",
+        &rules_path("demo-other"),
+        &rules_body(DENY_ALL),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(server.rules.ruleset("demo-other").is_some());
+    assert!(server.rules.is_open(PROJECT));
+
+    server.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn loaded_rules_do_not_change_what_firestore_serves_yet() {
+    let server = start(config()).await;
+    let (status, _) = send(
+        server.addr,
+        "PUT",
+        &rules_path(PROJECT),
+        &rules_body(DENY_ALL),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let mut client = FirestoreClient::connect(format!("http://{}", server.addr))
+        .await
+        .expect("client connects");
+    let root = format!("projects/{PROJECT}/databases/(default)/documents");
+    let name = Value {
+        value_type: Some(ValueType::StringValue("Alice".into())),
+    };
+    client
+        .create_document(CreateDocumentRequest {
+            parent: root.clone(),
+            collection_id: "users".into(),
+            document_id: "alice".into(),
+            document: Some(Document {
+                fields: [("name".to_string(), name.clone())].into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("served: rules are stored, not evaluated");
+    let fetched = client
+        .get_document(GetDocumentRequest {
+            name: format!("{root}/users/alice"),
+            ..Default::default()
+        })
+        .await
+        .expect("served")
+        .into_inner();
+    assert_eq!(fetched.fields["name"], name);
+
+    drop(client);
+    server.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn rules_file_is_loaded_at_startup_for_the_configured_project() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("firestore.rules");
+    std::fs::write(&path, DENY_ALL).expect("write rules");
+
+    let mut config = config();
+    config.rules_file = Some(path.clone());
+    let server = start(config).await;
+
+    let loaded = server.rules.ruleset(PROJECT).expect("loaded at startup");
+    assert_eq!(loaded.files()[0].content, DENY_ALL);
+    assert_eq!(
+        loaded.files()[0].name.as_deref(),
+        Some(path.to_str().expect("utf8"))
+    );
+
+    server.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn an_unreadable_or_empty_rules_file_stops_startup() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let mut missing = config();
+    missing.rules_file = Some(dir.path().join("absent.rules"));
+    let error = local::spawn(missing)
+        .await
+        .err()
+        .expect("a missing file is fatal");
+    assert!(format!("{error:#}").contains("--rules-file"), "{error:#}");
+
+    let empty = dir.path().join("empty.rules");
+    std::fs::write(&empty, "\n").expect("write");
+    let mut blank = config();
+    blank.rules_file = Some(empty);
+    let error = local::spawn(blank)
+        .await
+        .err()
+        .expect("an empty file is fatal");
+    assert!(format!("{error:#}").contains("empty"), "{error:#}");
+}
+
+#[tokio::test]
+async fn without_firestore_the_rules_path_says_it_is_disabled() {
+    let server = start(config().with_only(local::Service::Auth)).await;
+
+    let (status, body) = send(
+        server.addr,
+        "PUT",
+        &rules_path(PROJECT),
+        &rules_body(DENY_ALL),
+    )
+    .await;
+    assert_eq!(status, 404, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("--enable firestore")),
+        "{body}"
+    );
+
+    server.shutdown().await.expect("shutdown");
+}

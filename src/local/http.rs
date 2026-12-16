@@ -12,6 +12,8 @@
 //! * `GET /health` — a real check, which asks the store a question.
 //! * the Identity Toolkit REST surface, when `auth` is enabled — see
 //!   [`crate::local::auth`].
+//! * the Security Rules control endpoint, when `firestore` is enabled — see
+//!   [`crate::local::rules::http`].
 //!
 //! This is a deliberately small HTTP/1.1 responder rather than a web framework.
 //! It parses a request line, headers it needs, and a `Content-Length` body, and
@@ -28,6 +30,7 @@ use tracing::debug;
 
 use crate::local::auth::api::{self as auth_api, AuthApi, AuthRequest};
 use crate::local::config::{LocalConfig, Service};
+use crate::local::rules::{self, SharedRules};
 use crate::local::store::SharedStore;
 
 /// Longest request head we will read before giving up. The routes we serve take
@@ -55,6 +58,8 @@ pub struct HttpState {
     /// `None` rather than an always-present handler behind a flag, so a disabled
     /// service has no state and cannot be reached by accident.
     pub auth: Option<Arc<AuthApi>>,
+    /// The rules Firestore consults, present when `firestore` is enabled.
+    pub rules: Option<SharedRules>,
 }
 
 /// A parsed request — only the parts these routes use.
@@ -195,6 +200,12 @@ fn endpoints(config: &LocalConfig) -> Json {
             Json::from("/securetoken.googleapis.com/v1/token"),
         );
     }
+    if config.enables(Service::Firestore) {
+        endpoints.insert(
+            "securityRules".into(),
+            Json::from(rules::http::path_for("{projectId}")),
+        );
+    }
     Json::Object(endpoints)
 }
 
@@ -204,6 +215,16 @@ fn endpoints(config: &LocalConfig) -> Json {
 /// count, so a `fireup local` that has lost its database reports unhealthy
 /// instead of cheerfully answering 200 while every RPC fails.
 pub async fn route(request: &Request, state: &HttpState) -> (u16, Json) {
+    // Ahead of the auth surface, which claims the rest of `/emulator/`.
+    if let Some(project) = rules::http::project_of(&request.path) {
+        return rules::http::route(
+            &request.method,
+            project,
+            &request.body,
+            state.rules.as_deref(),
+        );
+    }
+
     // The auth surface owns its paths and its own error envelope, so it is
     // consulted before the read-only check below — its endpoints are POSTs.
     if auth_api::handles(&request.path) {
@@ -466,10 +487,14 @@ mod tests {
                 Arc::new(MemoryUserStore::new()),
             ))
         });
+        let rules = config
+            .enables(Service::Firestore)
+            .then(|| Arc::new(rules::RulesEngine::new()));
         HttpState {
             config,
             store,
             auth,
+            rules,
         }
     }
 
@@ -631,6 +656,32 @@ mod tests {
 
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["email"], "ada@example.com");
+    }
+
+    #[tokio::test]
+    async fn the_rules_path_reaches_the_rules_engine_not_the_auth_surface() {
+        let state = state();
+        let put = Request {
+            method: "PUT".into(),
+            path: "/emulator/v1/projects/demo:securityRules".into(),
+            query: String::new(),
+            body: br#"{"rules":{"files":[{"content":"service cloud.firestore {}"}]}}"#.to_vec(),
+        };
+
+        let (status, body) = route(&put, &state).await;
+        assert_eq!(status, 200, "{body}");
+        let rules = state.rules.as_ref().expect("firestore is enabled");
+        assert!(rules.ruleset("demo").is_some());
+
+        // The auth surface's own control paths are untouched.
+        let (status, _) = route(&get("/emulator/v1/projects/fireup-local/config"), &state).await;
+        assert_eq!(status, 200);
+
+        let (_, discovery) = route(&get("/"), &state).await;
+        assert_eq!(
+            discovery["endpoints"]["securityRules"],
+            "/emulator/v1/projects/{projectId}:securityRules"
+        );
     }
 
     #[tokio::test]

@@ -257,6 +257,18 @@ pub fn parse_id_token(
     project_id: &str,
     now_seconds: i64,
 ) -> Result<IdTokenClaims, TokenError> {
+    read_id_token(token, project_id, now_seconds).map(|(claims, _)| claims)
+}
+
+/// [`parse_id_token`], also handing back the whole claim set.
+///
+/// The checked fields are not enough for a caller that has to expose custom
+/// claims — Security Rules read them as `request.auth.token.<claim>`.
+pub fn read_id_token(
+    token: &str,
+    project_id: &str,
+    now_seconds: i64,
+) -> Result<(IdTokenClaims, Map<String, Json>), TokenError> {
     let claims = decode_claims(token)?;
 
     let audience = claims
@@ -284,12 +296,13 @@ pub fn parse_id_token(
         return Err(TokenError::Expired);
     }
 
-    Ok(IdTokenClaims {
+    let checked = IdTokenClaims {
         local_id,
         audience,
         issued_at_seconds: claims.get("iat").and_then(Json::as_i64).unwrap_or(0),
         expires_at_seconds,
-    })
+    };
+    Ok((checked, claims))
 }
 
 /// What a custom token asks for: a uid and optional extra claims.

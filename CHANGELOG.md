@@ -13,6 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Firestore Security Rules can be loaded into `fireup local`, with
+  `--rules-file` at startup or per project with
+  `PUT /emulator/v1/projects/{p}:securityRules` — the request
+  `@firebase/rules-unit-testing`'s `loadFirestoreRules` sends — and read back
+  with a Fireup-local `GET` of the same path. Rules are stored but **not yet
+  evaluated**: every request is still served, and every response and the
+  startup log say so. The caller is read from gRPC `authorization` metadata
+  into a `RequestAuth` the evaluator will use.
 - `fireup shadow`, a proxy for testing Fireup on an application's real
   traffic. It forwards each Firestore and Datastore gRPC call to the primary
   backend and answers with the primary's response. It sends the same call to
