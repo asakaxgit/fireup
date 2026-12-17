@@ -115,12 +115,17 @@ const write = (db, path, data) => runTransaction(db, async (tx) => tx.set(doc(db
 const update = (db, path, data) => runTransaction(db, async (tx) => tx.update(doc(db, path), data))
 const remove = (db, path) => runTransaction(db, async (tx) => tx.delete(doc(db, path)))
 
-/// The first snapshot or error a listener on `ref` produces.
+/// The first server-confirmed snapshot, or the error, a listener on `ref`
+/// produces. A client that has read `ref` before gets a cached snapshot first,
+/// before the server has ruled on the listen; skip it. Metadata changes are
+/// on so the confirmed snapshot still arrives when its data is the same.
 const firstEvent = (ref) =>
   new Promise((resolve) => {
     const unsubscribe = onSnapshot(
       ref,
+      { includeMetadataChanges: true },
       (snapshot) => {
+        if (snapshot.metadata.fromCache) return
         unsubscribe()
         resolve({ snapshot })
       },
