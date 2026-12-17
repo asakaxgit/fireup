@@ -857,8 +857,61 @@ Deferred — each evaluates to an error, and so denies, rather than to a guess:
   A target opened before rules are loaded stays open, and one opened before a
   replacement keeps the old rules. Load rules before opening listeners.
 
+### Testing with `@firebase/rules-unit-testing`
+
+Google's open-source rules unit-testing library works against `fireup local`
+unchanged, with two departures from its docs.
+[`scripts/smoke-local-rules.sh`](../../scripts/smoke-local-rules.sh) runs
+[`tests/local-smoke-rules/smoke.mjs`](../../tests/local-smoke-rules/smoke.mjs)
+on every pull request, in the `security rules (rules-unit-testing)` CI job;
+read it for a complete example.
+
+```js
+import { readFileSync } from 'node:fs'
+import { assertFails, assertSucceeds, initializeTestEnvironment } from '@firebase/rules-unit-testing'
+import { doc, getDoc, runTransaction } from 'firebase/firestore'
+
+const env = await initializeTestEnvironment({
+  projectId: 'demo-my-app',
+  firestore: { host: '127.0.0.1', port: 4589, rules: readFileSync('firestore.rules', 'utf8') },
+})
+const alice = env.authenticatedContext('alice').firestore()
+
+await assertSucceeds(getDoc(doc(alice, 'users/alice')))
+await assertFails(runTransaction(alice, async (tx) => tx.set(doc(alice, 'users/bob'), { name: 'x' })))
+```
+
+| Library call | Against `fireup local` |
+|---|---|
+| `initializeTestEnvironment({ firestore: { host, port, rules } })` | served — loads the rules; a file that does not parse rejects with its line and column |
+| `authenticatedContext(uid, claims)`, `unauthenticatedContext()` | served — `request.auth.uid`, and the claims as `request.auth.token` |
+| `withSecurityRulesDisabled(fn)` | served — the context sends `Bearer owner`, honoured from loopback |
+| `assertSucceeds`, `assertFails` | served — a denial is `PERMISSION_DENIED`, which is what `assertFails` looks for |
+| `getDoc`, `getDocs`, `onSnapshot`, `runTransaction` | served, and checked as [above](#what-is-enforced) |
+| `setDoc`, `addDoc`, `updateDoc`, `deleteDoc`, `writeBatch` | **hang** — the web SDK sends them over the streaming `Write` RPC, which is `UNIMPLEMENTED` here, and retries that forever instead of failing. Write with `runTransaction` until `Write` is served |
+| `clearFirestore()` | **not served** — its `DELETE /emulator/v1/projects/{p}/databases/(default)/documents` is a `404`. Use a project id per test file or run instead |
+| `FIREBASE_EMULATOR_HUB` discovery, `firebase emulators:exec` | not served — pass `host` and `port`, or set `FIRESTORE_EMULATOR_HOST` |
+| `database`, `storage` options, `clearDatabase()`, `clearStorage()` | not served — Fireup has no Realtime Database or Cloud Storage |
+
+Rules features the smoke proves, each through the library: `get` vs `list`,
+`create` vs `update` vs `delete`, `request.resource.data` validation with
+`keys().hasOnly()`, `is`, `size()`, comparing `request.resource` with
+`resource`, a transaction denied as a whole, a query refused when one result is
+denied, `serverTimestamp()` equal to `request.time`, custom claims, `exists()`,
+`function` with parameters, and a listener removed with `permission-denied`.
+The last check asserts a gap: a rule that reads `request.query` denies.
+
 ### Not covered
 
+- **Language features listed under [Deferred](#expression-support)** —
+  `request.query`, `getAfter()`/`existsAfter()`, map `diff()`, string
+  `matches()`/`split()`/`replace()`, sets, `timestamp`/`duration` methods,
+  `math.*`, `hashing.*`, `latlng.*`. Each denies rather than guesses.
+- **The Emulator Suite's tooling around rules** — no rules playground,
+  evaluation trace or coverage report, and no `firebase.json` / `firestore.rules`
+  discovery: load the file with `--rules-file` or `initializeTestEnvironment`.
+- **More than one file per ruleset**, and rules for any service but
+  `cloud.firestore`.
 - **Datastore** — no rules, as in production.
 - **The HTTP surface** does not check `Host`, so a page loaded from another
   origin could reach the unauthenticated control endpoints (`:securityRules`,
@@ -1242,6 +1295,7 @@ scripts/conformance-local.sh
 scripts/smoke-local-firestore.sh
 scripts/smoke-local-datastore.sh
 scripts/smoke-local-auth.sh
+scripts/smoke-local-rules.sh
 
 # The merge gate: every smoke suite on both stores, against the committed
 # baseline. See "Fidelity regression gate" below.
@@ -1250,8 +1304,9 @@ FIREUP_SMOKE_POSTGRES_URL=... scripts/fidelity-smoke-gate.sh
 
 Each smoke script builds the binary, starts the server on a free port, runs its
 Node test, and stops the server. They need network access the first time, to
-`npm install` into `tests/local-smoke/` (Firestore and Auth) and
-`tests/local-smoke-datastore/`.
+`npm install` into `tests/local-smoke/` (Firestore and Auth),
+`tests/local-smoke-datastore/` and `tests/local-smoke-rules/` (Security Rules,
+which needs Node 24.12 or later).
 
 ### The conformance suite
 

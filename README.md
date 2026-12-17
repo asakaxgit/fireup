@@ -139,6 +139,7 @@ drive Google's clients):
 scripts/smoke-local-firestore.sh
 scripts/smoke-local-datastore.sh
 scripts/smoke-local-auth.sh
+scripts/smoke-local-rules.sh   # Security Rules, via @firebase/rules-unit-testing
 ```
 
 What is served vs refused is the
@@ -438,6 +439,7 @@ cargo test --test local_firestore_tests --test local_datastore_tests --test loca
 scripts/smoke-local-firestore.sh
 scripts/smoke-local-datastore.sh
 scripts/smoke-local-auth.sh
+scripts/smoke-local-rules.sh   # Security Rules, via @firebase/rules-unit-testing
 ```
 
 Durable-store tests skip unless you point them at a dedicated database you own;

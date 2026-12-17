@@ -38,6 +38,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from a loopback address, an ID token is checked against the project the
   request names, and a token whose `sub` and `user_id` disagree is refused.
   The Datastore surface does not consult rules.
+- `scripts/smoke-local-rules.sh` drives `fireup local`'s Security Rules with
+  Google's `@firebase/rules-unit-testing`, and runs on every pull request as
+  the `security rules (rules-unit-testing)` CI job. `docs/local/README.md`
+  says which of the library's calls work, which hang (`setDoc` and the other
+  calls the web SDK sends over the streaming `Write` RPC) and which are not
+  served (`clearFirestore()`), and lists the unsupported language features in
+  one place; `COMPARISON.md` no longer says Fireup has no Security Rules.
 - `fireup shadow`, a proxy for testing Fireup on an application's real
   traffic. It forwards each Firestore and Datastore gRPC call to the primary
   backend and answers with the primary's response. It sends the same call to
