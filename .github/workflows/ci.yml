@@ -412,3 +412,46 @@ jobs:
 
       - name: End-to-end against fireup local
         run: scripts/smoke-local-admin-wrapper.sh
+
+  # Firestore Security Rules, driven by Google's @firebase/rules-unit-testing:
+  # load a ruleset, act as signed-in, signed-out and rules-disabled callers, and
+  # read the outcome with assertSucceeds/assertFails. The Rust enforcement tests
+  # say what the server does; this says the library's documented workflow works
+  # against it. Its own job, for the same reason as `fireup-admin`.
+  security-rules:
+    name: security rules (rules-unit-testing)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          cargo --version && rustc --version
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          # @firebase/rules-unit-testing 6 requires >=24.12.
+          node-version: 24
+          cache: npm
+          cache-dependency-path: tests/local-smoke-rules/package-lock.json
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-security-rules-${{ hashFiles('Cargo.lock') }}
+
+      - name: Install
+        run: npm ci --no-audit --no-fund --prefix tests/local-smoke-rules
+
+      - name: Build
+        run: cargo build --locked --bin fireup
+
+      - name: rules-unit-testing against fireup local
+        run: scripts/smoke-local-rules.sh

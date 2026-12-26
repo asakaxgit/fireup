@@ -455,7 +455,9 @@ stubs at all.
 
 **Still unserved** (answer `UNIMPLEMENTED` with a message naming the gap):
 the streaming `Write` RPC, aggregation queries, `PartitionQuery`,
-point-in-time reads, and security rules. The fidelity matrix in
+and point-in-time reads. Security Rules are enforced for a documented
+subset of the language (#178–#180), checked with `@firebase/rules-unit-testing`
+by `scripts/smoke-local-rules.sh`. The fidelity matrix in
 `docs/local/README.md` is the authoritative list.
 
 Collection group queries, query cursors, and nested field paths in filters,
